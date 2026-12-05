@@ -348,6 +348,7 @@ export default async function handler(req, res) {
               mlsNumber: r.mls_number,
               soldDate: r.sold_date,
               livingSqft: r.living_area_sqft,
+              lotSqft: r.lot_sqft ?? null,
               yearBuilt: r.year_built,
 
               beds:
