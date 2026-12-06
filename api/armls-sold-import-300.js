@@ -1,15 +1,18 @@
 
- // Deploy as api/armls-sold-import-300.js
-// Controlled ZIP 85003 import: pages 1-3, 100 records/page.
-// Requires signed-in BlueVera administrator bearer token.
+// BlueVera ARMLS Willo Historical Import
+// Deploy as api/armls-sold-import-300.js
+// 38 candidate batches, 100 records per page.
+// Administrator authentication required.
+// Preview before committing to Supabase.
+// No public map or Disclosure Rating changes.
 
 const SB = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
 const KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const SPARK = process.env.SPARK_ACCESS_TOKEN;
 
 const ZIP = '85003';
-const FROM = '2021-10-15';
-const TO = '2026-10-15';
+const FROM = '2011-01-01';
+const TO = '2026-12-05';
 
 const FIELDS = {
   flooring: ['Floor Yr Updated', 'Floor Partial/Full'],
@@ -41,9 +44,7 @@ const num = x =>
 const year = x => {
   const n = num(x);
 
-  return Number.isInteger(n) &&
-    n >= 1800 &&
-    n <= 2027
+  return Number.isInteger(n) && n >= 1800 && n <= 2027
     ? n
     : null;
 };
@@ -57,6 +58,7 @@ function deepFind(obj, key) {
 
   for (const v of Object.values(obj)) {
     const x = deepFind(v, key);
+
     if (x != null) return x;
   }
 
@@ -66,6 +68,10 @@ function deepFind(obj, key) {
 function encodeResponse(res, status, payload) {
   return res.status(status).json(payload);
 }
+
+// ==========================================
+// ADMINISTRATOR AUTHENTICATION
+// ==========================================
 
 async function authenticatedAdmin(req) {
   const bearer = /^Bearer\s+(.+)$/i.exec(
@@ -86,13 +92,16 @@ async function authenticatedAdmin(req) {
     );
   }
 
-  const identity = await fetch(`${SB}/auth/v1/user`, {
-    headers: {
-      apikey: KEY,
-      Authorization: `Bearer ${bearer[1]}`
-    },
-    signal: AbortSignal.timeout(10000)
-  });
+  const identity = await fetch(
+    `${SB}/auth/v1/user`,
+    {
+      headers: {
+        apikey: KEY,
+        Authorization: `Bearer ${bearer[1]}`
+      },
+      signal: AbortSignal.timeout(10000)
+    }
+  );
 
   if (!identity.ok) {
     throw Object.assign(
@@ -147,8 +156,13 @@ async function authenticatedAdmin(req) {
   }
 }
 
+// ==========================================
+// NUMERIC FIELD FALLBACKS
+// ==========================================
+
 function firstNumber(values, predicate) {
   for (const value of values) {
+
     if (
       typeof value !== 'number' &&
       typeof value !== 'string'
@@ -160,19 +174,135 @@ function firstNumber(values, predicate) {
         : value
     );
 
-    if (n !== null && predicate(n)) {
-      return n;
-    }
+    if (n !== null && predicate(n)) return n;
   }
 
   return null;
 }
 
+// ==========================================
+// WILLO NEIGHBORHOOD FILTER
+// Thomas Road to McDowell Road
+// 7th Avenue to Central Avenue
+// ==========================================
+
+function willoMatch(record) {
+  const f = record.StandardFields || record;
+
+  const sub = String(
+    f.PropertySubType || ''
+  ).trim().toLowerCase();
+
+  if (sub && sub !== 'single family residence') {
+    return 'outside';
+  }
+
+  if (!sub) return 'review';
+
+  if (
+    String(f.City || '').toLowerCase() !== 'phoenix'
+  ) {
+    return 'review';
+  }
+
+  const n = Number(
+    f.StreetNumberInteger || f.StreetNumber
+  );
+
+  const dir = String(
+    f.StreetDirPrefix || ''
+  ).toUpperCase();
+
+  const street = String(
+    f.StreetName || ''
+  ).trim().toUpperCase();
+
+  const suffix = String(
+    f.StreetSuffix || ''
+  ).toUpperCase();
+
+  if (!Number.isInteger(n) || n <= 0 || !street) {
+    return 'review';
+  }
+
+  if (dir === 'W') {
+
+    if (n >= 700) return 'outside';
+
+    if (['THOMAS', 'MCDOWELL'].includes(street)) {
+      return 'review';
+    }
+
+    const cross = [
+      'EDGEMONT',
+      'WINDSOR',
+      'CAMBRIDGE',
+      'WILSHIRE',
+      'LEWIS',
+      'VERNON',
+      'MONTE VISTA',
+      'CYPRESS',
+      'HOLLY',
+      'PALM',
+      'GRANADA',
+      'CORONADO',
+      'ALMERIA',
+      'ENCANTO',
+      'VIRGINIA'
+    ];
+
+    return cross.includes(street)
+      ? 'match'
+      : 'review';
+  }
+
+  if (dir === 'N') {
+
+    if (n < 1600 || n >= 2900) {
+      return 'outside';
+    }
+
+    if (
+      street === 'CENTRAL' ||
+      /^7(?:TH)?$/.test(street)
+    ) {
+      return 'review';
+    }
+
+    if (
+      /^[1-6](?:ST|ND|RD|TH)?$/.test(street) &&
+      ['AVE', 'AVENUE'].includes(suffix)
+    ) {
+      return 'match';
+    }
+
+    if (['ST', 'STREET'].includes(suffix)) {
+      return 'outside';
+    }
+
+    return 'review';
+  }
+
+  return ['E', 'S'].includes(dir)
+    ? 'outside'
+    : 'review';
+}
+
+// ==========================================
+// MAP ARMLS FIELDS TO SUPABASE
+// ==========================================
+
 function mapRecord(record) {
   const f = record.StandardFields || record;
-  const custom = record.CustomFields || f.CustomFields || {};
 
-  const mls = textOrNull(f.ListingId || f.MlsId);
+  const custom =
+    record.CustomFields ||
+    f.CustomFields ||
+    {};
+
+  const mls = textOrNull(
+    f.ListingId || f.MlsId
+  );
 
   if (!mls) return null;
 
@@ -188,23 +318,32 @@ function mapRecord(record) {
     );
 
   const row = {
-    listing_key: textOrNull(f.ListingKey || record.Id),
+
+    listing_key:
+      textOrNull(f.ListingKey || record.Id),
+
     mls_number: mls,
+
     property_address: addr,
+
     city: textOrNull(f.City),
+
     state: textOrNull(f.StateOrProvince),
+
     zip_code: textOrNull(f.PostalCode),
 
     parcel_number: textOrNull(
       f.ParcelNumber || f.TaxParcelId
     ),
 
-    property_type: textOrNull(f.PropertyType),
+    property_type:
+      textOrNull(f.PropertyType),
 
-    year_built: year(f.YearBuilt),
+    year_built:
+      year(f.YearBuilt),
 
-    // Historical MLS living square footage.
-    // BuildingAreaTotal is the ARMLS fallback.
+    // Living square footage
+
     living_area_sqft: firstNumber([
       f.LivingArea,
       f.LivingAreaSqFt,
@@ -216,48 +355,62 @@ function mapRecord(record) {
       f.BuildingAreaTotal
     ], n => n > 0 && n < 1000000),
 
-    // Historical MLS lot square footage.
+    // Lot square footage
+
     lot_sqft: firstNumber([
       f.LotSizeSquareFeet,
       deepFind(custom, 'Approx Lot SqFt'),
+
       /^(square feet|sq\.?\s*ft\.?|sqft)$/i.test(
         String(f.LotSizeUnits || '').trim()
       )
         ? f.LotSizeArea
         : null
+
     ], n => n > 0),
 
-    // Bedrooms.
+    // Bedrooms
+
     bedrooms: firstNumber([
       f.BedsTotal,
       f.BedroomsTotal,
       deepFind(custom, '# Bedrooms')
     ], n => Number.isInteger(n) && n >= 0),
 
-    // Bathrooms.
+    // Bathrooms
+
     bathrooms_total: firstNumber([
       f.BathsTotal,
       f.BathroomsTotalInteger,
       deepFind(custom, 'Total Bathrooms')
     ], n => n >= 0),
 
+    // Historical sale
+
     sold_date:
-      /^\d{4}-\d{2}-\d{2}/.test(String(f.CloseDate || ''))
+      /^\d{4}-\d{2}-\d{2}/.test(
+        String(f.CloseDate || '')
+      )
         ? String(f.CloseDate).slice(0, 10)
         : null,
 
-    sold_price: num(f.ClosePrice),
+    sold_price:
+      num(f.ClosePrice),
 
     listing_status: textOrNull(
       f.StandardStatus || f.MlsStatus
     ),
 
-    updated_at: new Date().toISOString()
+    updated_at:
+      new Date().toISOString()
   };
 
-  // Historical system and improvement information.
-  for (const [field, [yearLabel, scopeLabel]]
-    of Object.entries(FIELDS)) {
+  // Historical reported improvements
+
+  for (
+    const [field, [yearLabel, scopeLabel]]
+    of Object.entries(FIELDS)
+  ) {
 
     row[field] = textOrNull(
       deepFind(custom, scopeLabel)
@@ -271,9 +424,16 @@ function mapRecord(record) {
   return row;
 }
 
+// ==========================================
+// RETRIEVE ARMLS HISTORICAL PAGE
+// ==========================================
+
 async function sparkPage(page) {
+
   if (!SPARK) {
-    throw new Error('SPARK_ACCESS_TOKEN is missing.');
+    throw new Error(
+      'SPARK_ACCESS_TOKEN is missing.'
+    );
   }
 
   const filter =
@@ -287,7 +447,8 @@ async function sparkPage(page) {
     _limit: '100',
     _page: String(page),
     _expand: 'CustomFields',
-    _pagination: '1'
+    _pagination: '1',
+    _orderby: 'ListingId'
   });
 
   const reply = await fetch(
@@ -301,7 +462,8 @@ async function sparkPage(page) {
     }
   );
 
-  const json = await reply.json().catch(() => null);
+  const json = await reply.json()
+    .catch(() => null);
 
   if (
     !reply.ok ||
@@ -316,27 +478,41 @@ async function sparkPage(page) {
 
   return {
     results: json.D.Results,
-    total: num(json.D.Pagination?.TotalRows)
+
+    total:
+      num(json.D.Pagination?.TotalRows),
+
+    totalPages:
+      num(json.D.Pagination?.TotalPages)
   };
 }
 
+// ==========================================
+// SUPABASE UPSERT
+// ==========================================
+
 async function supabaseUpsert(rows) {
+
   const response = await fetch(
     `${SB}/rest/v1/armls_sold_properties?on_conflict=mls_number`,
     {
       method: 'POST',
+
       headers: {
         apikey: KEY,
         Authorization: `Bearer ${KEY}`,
         'Content-Type': 'application/json',
         Prefer: 'resolution=merge-duplicates,return=representation'
       },
+
       body: JSON.stringify(rows),
+
       signal: AbortSignal.timeout(25000)
     }
   );
 
-  const data = await response.json().catch(() => null);
+  const data = await response.json()
+    .catch(() => null);
 
   if (!response.ok || !Array.isArray(data)) {
     throw new Error(
@@ -348,10 +524,16 @@ async function supabaseUpsert(rows) {
   return data;
 }
 
+// ==========================================
+// VERIFY SAVED MLS RECORDS
+// ==========================================
+
 async function countSaved(numbers) {
+
   let present = 0;
 
   for (let i = 0; i < numbers.length; i += 50) {
+
     const clause = numbers
       .slice(i, i + 50)
       .map(x =>
@@ -383,16 +565,26 @@ async function countSaved(numbers) {
     }
 
     const rows = await response.json();
+
     present += rows.length;
   }
 
   return present;
 }
 
+// ==========================================
+// MAIN API HANDLER
+// ==========================================
+
 export default async function handler(req, res) {
-  res.setHeader('Cache-Control', 'private, no-store');
+
+  res.setHeader(
+    'Cache-Control',
+    'private, no-store'
+  );
 
   if (req.method !== 'POST') {
+
     return encodeResponse(res, 405, {
       success: false,
       error: 'POST only.'
@@ -400,31 +592,60 @@ export default async function handler(req, res) {
   }
 
   try {
+
     await authenticatedAdmin(req);
 
     const page = Number(req.body?.page);
 
-    if (![1, 2, 3].includes(page)) {
+    if (
+      !Number.isInteger(page) ||
+      page < 1 ||
+      page > 38
+    ) {
+
       return encodeResponse(res, 400, {
         success: false,
-        error: 'Allowed pages are 1, 2 and 3 only.'
+        error:
+          'Allowed Willo candidate pages: 1–38.'
       });
     }
 
+    // Preview by default.
+    // Database writes require explicit commit.
+
+    const commit = req.body?.commit === true;
+
     const fetched = await sparkPage(page);
 
-    if (fetched.results.length !== 100) {
+    const expected = page === 38 ? 47 : 100;
+
+    if (
+      fetched.total !== 3747 ||
+      fetched.results.length !== expected
+    ) {
       throw new Error(
-        `Page ${page} returned ${fetched.results.length}, ` +
-        `expected 100; no records saved.`
+        'Spark candidate count changed from the verified search. ' +
+        'No records saved. Repeat the read-only search before importing.'
       );
     }
 
-    const mapped = fetched.results.map(mapRecord);
+    const matched = fetched.results.filter(
+      r => willoMatch(r) === 'match'
+    );
+
+    const review = fetched.results.filter(
+      r => willoMatch(r) === 'review'
+    ).length;
+
+    const mapped = matched.map(mapRecord);
+
+    // Reject incomplete or out-of-scope listings.
 
     if (
       mapped.some(x =>
         !x ||
+        !/^\d{5,12}$/.test(x.mls_number) ||
+        !x.property_address ||
         x.zip_code !== ZIP ||
         String(x.listing_status || '').toLowerCase() !== 'closed' ||
         !x.sold_date ||
@@ -432,36 +653,110 @@ export default async function handler(req, res) {
         x.sold_date > TO
       )
     ) {
+
       throw new Error(
-        'Spark page contained an incomplete or ' +
-        'out-of-scope listing; no records saved.'
+        'Incomplete or out-of-scope matched listing; no records saved.'
       );
     }
 
-    const keys = mapped.map(x => x.mls_number);
+    const keys = mapped.map(
+      x => x.mls_number
+    );
 
-    if (new Set(keys).size !== 100) {
+    if (new Set(keys).size !== keys.length) {
+
       throw new Error(
-        'Duplicate MLS numbers in Spark page; no records saved.'
+        'Duplicate MLS numbers; no records saved.'
       );
     }
 
-    // Preserve previously populated dimensions when
-    // Spark returns missing or masked values.
+    // Report dimension completeness.
+
+    const coverage = {
+
+      livingSqft:
+        mapped.filter(
+          r => r.living_area_sqft != null
+        ).length,
+
+      lotSqft:
+        mapped.filter(
+          r => r.lot_sqft != null
+        ).length,
+
+      bedrooms:
+        mapped.filter(
+          r => r.bedrooms != null
+        ).length,
+
+      bathrooms:
+        mapped.filter(
+          r => r.bathrooms_total != null
+        ).length
+    };
+
+    // READ-ONLY PREVIEW
+
+    if (!commit) {
+
+      return encodeResponse(res, 200, {
+        success: true,
+
+        mode: 'preview',
+
+        page,
+
+        scanned:
+          fetched.results.length,
+
+        matched:
+          mapped.length,
+
+        review,
+
+        dimensionCoverage:
+          coverage,
+
+        mlsNumbers:
+          keys
+      });
+    }
+
+    // Confirm current MLS numbers match preview.
+
+    if (
+      !Array.isArray(req.body?.expectedMls) ||
+
+      JSON.stringify(
+        [...req.body.expectedMls].sort()
+      ) !==
+
+      JSON.stringify(
+        [...keys].sort()
+      )
+    ) {
+
+      throw new Error(
+        'Preview MLS numbers do not match current page; no records saved.'
+      );
+    }
+
+    // Preserve existing information.
+    // Missing incoming values do not erase stored values.
 
     const groups = new Map();
 
     for (const row of mapped) {
-      for (const key of [
-        'living_area_sqft',
-        'lot_sqft',
-        'bedrooms',
-        'bathrooms_total'
-      ]) {
-        if (row[key] === null) delete row[key];
+
+      for (const key of Object.keys(row)) {
+
+        if (row[key] === null) {
+          delete row[key];
+        }
       }
 
-      const signature = Object.keys(row).sort().join(',');
+      const signature =
+        Object.keys(row).sort().join(',');
 
       if (!groups.has(signature)) {
         groups.set(signature, []);
@@ -470,46 +765,75 @@ export default async function handler(req, res) {
       groups.get(signature).push(row);
     }
 
+    // Write matched Willo properties only.
+
     const written = [];
 
     for (const group of groups.values()) {
-      written.push(...await supabaseUpsert(group));
+
+      written.push(
+        ...await supabaseUpsert(group)
+      );
     }
+
+    // Verify database records.
 
     const verified = await countSaved(keys);
 
-    if (verified !== 100) {
+    if (verified !== keys.length) {
+
       throw new Error(
-        `Database verification found ${verified} of 100 ` +
+        `Database verification found ${verified} of ${keys.length} ` +
         `MLS numbers. Review before retrying.`
       );
     }
 
     return encodeResponse(res, 200, {
+
       success: true,
+
       zip: ZIP,
+
       page,
-      fetched: fetched.results.length,
-      upserted: written.length,
+
+      mode: 'committed',
+
+      matched: keys.length,
+
+      review,
+
+      fetched:
+        fetched.results.length,
+
+      upserted:
+        written.length,
+
       verified,
-      sparkReportedTotal: fetched.total,
+
+      sparkReportedTotal:
+        fetched.total,
 
       dimensionCoverage: {
-        livingSqft: mapped.filter(
-          r => r.living_area_sqft != null
-        ).length,
 
-        lotSqft: mapped.filter(
-          r => r.lot_sqft != null
-        ).length,
+        livingSqft:
+          mapped.filter(
+            r => r.living_area_sqft != null
+          ).length,
 
-        bedrooms: mapped.filter(
-          r => r.bedrooms != null
-        ).length,
+        lotSqft:
+          mapped.filter(
+            r => r.lot_sqft != null
+          ).length,
 
-        bathrooms: mapped.filter(
-          r => r.bathrooms_total != null
-        ).length
+        bedrooms:
+          mapped.filter(
+            r => r.bedrooms != null
+          ).length,
+
+        bathrooms:
+          mapped.filter(
+            r => r.bathrooms_total != null
+          ).length
       },
 
       listingsWithImprovements:
@@ -525,14 +849,20 @@ export default async function handler(req, res) {
     });
 
   } catch (err) {
-    console.error('ARMLS sold import failed:', err);
+
+    console.error(
+      'ARMLS sold import failed:',
+      err
+    );
 
     return encodeResponse(
       res,
       err.status || 500,
       {
         success: false,
-        error: err.message || 'Import failed.'
+
+        error:
+          err.message || 'Import failed.'
       }
     );
   }
