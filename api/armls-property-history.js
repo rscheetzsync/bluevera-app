@@ -1,11 +1,17 @@
 // BlueVera — ARMLS Historical Property Verification
 // Location: bluevera-app/api/armls-property-history.js
+// Supports Willo (85003) and Coronado (85006)
 
 const ALLOWED_ORIGINS = new Set([
   "https://bluevera.org",
   "https://www.bluevera.org",
   "https://bluevera.app",
   "https://www.bluevera.app"
+]);
+
+const SUPPORTED_ZIPS = new Set([
+  "85003",
+  "85006"
 ]);
 
 const clean = v => String(v ?? "").trim();
@@ -232,15 +238,17 @@ export default async function handler(req, res) {
 
     const apn = parcel(req.body?.apn);
 
-    // Initial Willo pilot — ZIP 85003.
+    // Supported historical MLS coverage:
+    // Willo — 85003
+    // Coronado — 85006
 
     if (
-      zip !== "85003" ||
+      !SUPPORTED_ZIPS.has(zip) ||
       (addressZip && addressZip !== zip)
     ) {
       return fail(
         400,
-        "Willo pilot currently covers ZIP 85003 only"
+        "Historical MLS coverage currently includes ZIP 85003 and 85006 only"
       );
     }
 
@@ -263,6 +271,7 @@ export default async function handler(req, res) {
     }
 
     // Retrieve existing imported sold records.
+    // Search the requested, supported ZIP code.
 
     const rows = [];
 
@@ -276,7 +285,7 @@ export default async function handler(req, res) {
         "armls_sold_properties",
         {
           select: "*",
-          zip_code: "eq.85003",
+          zip_code: `eq.${zip}`,
           property_address: `ilike.${number} %`,
           order: "mls_number.asc",
           limit: "200",
@@ -383,7 +392,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       success: true,
       source: "ARMLS",
-      coverage: "Imported closed listings in ZIP 85003",
+      coverage: `Imported closed listings in ZIP ${zip}`,
       listings
     });
 
