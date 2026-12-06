@@ -1,11 +1,11 @@
-
- // BlueVera ARMLS sold history
-// ZIP and Willo neighborhood read-only admin diagnostic.
+// BlueVera ARMLS Sold Property History
+// Willo + Coronado + ZIP + Individual MLS Search
 // Deploy to: api/armls-sold-history-test.js
-// Browser must send Authorization: Bearer <Supabase access token>.
-// NEVER expose Supabase service-role or Spark credentials in browser code.
+// Authenticated administrator access only.
+// No database writes.
 
 const BASE = 'https://replication.sparkapi.com/v1';
+
 const START_DATE = '2021-10-15';
 const END_DATE = '2026-10-15';
 
@@ -56,7 +56,9 @@ function dateOrNull(v) {
 }
 
 function deepFind(obj, key) {
-  if (!obj || typeof obj !== 'object') return null;
+  if (!obj || typeof obj !== 'object') {
+    return null;
+  }
 
   if (Object.prototype.hasOwnProperty.call(obj, key)) {
     return obj[key];
@@ -124,15 +126,19 @@ function normalize(record) {
     parcel:
       stringOrNull(f.ParcelNumber || f.TaxParcelId),
 
-    propertyType: stringOrNull(f.PropertyType),
+    propertyType:
+      stringOrNull(f.PropertyType),
 
-    yearBuilt: yearOrNull(f.YearBuilt),
+    propertySubType:
+      stringOrNull(f.PropertySubType),
 
-    sqft: numberOrNull(
+    yearBuilt:
+      yearOrNull(f.YearBuilt),
+
+    sqft:
       numberOrNull(f.LivingArea) ??
       numberOrNull(f.BuildingAreaTotal) ??
-      numberOrNull(deepFind(custom, 'Approx SQFT'))
-    ),
+      numberOrNull(deepFind(custom, 'Approx SQFT')),
 
     lotSqft:
       numberOrNull(f.LotSizeSquareFeet) ??
@@ -148,29 +154,35 @@ function normalize(record) {
       numberOrNull(f.BathroomsTotalInteger) ??
       numberOrNull(deepFind(custom, 'Total Bathrooms')),
 
-    propertySubType:
-      stringOrNull(f.PropertySubType),
+    status:
+      stringOrNull(f.StandardStatus || f.MlsStatus),
 
-    status: stringOrNull(
-      f.StandardStatus || f.MlsStatus
-    ),
+    closeDate:
+      dateOrNull(f.CloseDate),
 
-    closeDate: dateOrNull(f.CloseDate),
+    closePrice:
+      numberOrNull(f.ClosePrice),
 
-    closePrice: numberOrNull(f.ClosePrice),
-
-    remarks: stringOrNull(f.PublicRemarks),
+    remarks:
+      stringOrNull(f.PublicRemarks),
 
     updates,
 
-    updateCount: Object.keys(updates).length
+    updateCount:
+      Object.keys(updates).length
   };
 }
 
-// Phoenix address-grid screening for the selected Willo rectangle.
-// Boundary streets and unrecognized addresses require manual review.
+
+// ==========================================
+// WILLO NEIGHBORHOOD
+// Thomas to McDowell
+// 7th Avenue to Central Avenue
+// ZIP 85003
+// ==========================================
 
 function willoMatch(record) {
+
   const f = record.StandardFields || record;
 
   const sub = String(
@@ -208,6 +220,7 @@ function willoMatch(record) {
   }
 
   if (dir === 'W') {
+
     if (n >= 700) return 'outside';
 
     if (['THOMAS', 'MCDOWELL'].includes(street)) {
@@ -238,6 +251,7 @@ function willoMatch(record) {
   }
 
   if (dir === 'N') {
+
     if (n < 1600 || n >= 2900) {
       return 'outside';
     }
@@ -268,15 +282,141 @@ function willoMatch(record) {
     : 'review';
 }
 
+
+// ==========================================
+// CORONADO NEIGHBORHOOD PILOT
+// Thomas to McDowell
+// 7th Street to 16th Street
+// ZIP 85006
+// Address-grid screening, not official polygon.
+// ==========================================
+
+function coronadoMatch(record) {
+
+  const f = record.StandardFields || record;
+
+  const sub = String(
+    f.PropertySubType || ''
+  ).trim().toLowerCase();
+
+  if (sub && sub !== 'single family residence') {
+    return 'outside';
+  }
+
+  if (
+    !sub ||
+    String(f.City || '').trim().toLowerCase() !== 'phoenix'
+  ) {
+    return 'review';
+  }
+
+  const n = Number(
+    f.StreetNumberInteger || f.StreetNumber
+  );
+
+  const dir = String(
+    f.StreetDirPrefix || ''
+  ).trim().toUpperCase();
+
+  const street = String(
+    f.StreetName || ''
+  ).trim().toUpperCase();
+
+  const suffix = String(
+    f.StreetSuffix || ''
+  ).trim().toUpperCase();
+
+  if (!Number.isInteger(n) || n <= 0 || !street) {
+    return 'review';
+  }
+
+  if (dir === 'E') {
+
+    if (n < 700 || n >= 1600) {
+      return 'outside';
+    }
+
+    if (
+      ['THOMAS', 'MCDOWELL'].includes(street) ||
+      n === 700
+    ) {
+      return 'review';
+    }
+
+    const cross = [
+      'VIRGINIA',
+      'CAMBRIDGE',
+      'WINDSOR',
+      'WILSHIRE',
+      'LEWIS',
+      'VERNON',
+      'YALE',
+      'OAK',
+      'SHERIDAN',
+      'ROANOKE',
+      'MONTE VISTA',
+      'CYPRESS',
+      'HOLLY',
+      'PALM',
+      'GRANADA',
+      'CORONADO',
+      'ALMERIA',
+      'ENCANTO',
+      'EDGEMONT'
+    ];
+
+    return cross.includes(street)
+      ? 'match'
+      : 'review';
+  }
+
+  if (dir === 'N') {
+
+    if (n < 1600 || n >= 2900) {
+      return 'outside';
+    }
+
+    const numbered =
+      /^(\d+)(?:ST|ND|RD|TH)?$/.exec(street);
+
+    if (
+      !numbered ||
+      !['ST', 'STREET'].includes(suffix)
+    ) {
+      return 'review';
+    }
+
+    const k = Number(numbered[1]);
+
+    if (k === 7 || k === 16 || n === 1600) {
+      return 'review';
+    }
+
+    return k >= 8 && k <= 15
+      ? 'match'
+      : 'outside';
+  }
+
+  return ['W', 'S'].includes(dir)
+    ? 'outside'
+    : 'review';
+}
+
+
 function validDate(s) {
+
   return /^\d{4}-\d{2}-\d{2}$/.test(s) &&
     !Number.isNaN(Date.parse(s)) &&
     new Date(s).toISOString().slice(0, 10) === s;
 }
 
-// Verify existing BlueVera administrator login.
+
+// ==========================================
+// ADMIN AUTHORIZATION
+// ==========================================
 
 async function requireAdmin(req) {
+
   const bearer = /^Bearer\s+(.+)$/i.exec(
     String(req.headers.authorization || '')
   );
@@ -284,8 +424,7 @@ async function requireAdmin(req) {
   if (!bearer) {
     return {
       status: 401,
-      error:
-        'Missing Supabase admin access token. Please sign in again.'
+      error: 'Missing Supabase admin access token.'
     };
   }
 
@@ -299,8 +438,7 @@ async function requireAdmin(req) {
   if (!base || !serviceKey) {
     return {
       status: 503,
-      error:
-        'Supabase admin verification environment variables are missing.'
+      error: 'Supabase environment variables are missing.'
     };
   }
 
@@ -319,8 +457,7 @@ async function requireAdmin(req) {
   if (!identity.ok) {
     return {
       status: 401,
-      error:
-        'Supabase admin session is invalid or expired. Please log in again.'
+      error: 'Admin session invalid or expired.'
     };
   }
 
@@ -329,8 +466,7 @@ async function requireAdmin(req) {
   if (!user?.id || !normalizeEmail(user.email)) {
     return {
       status: 401,
-      error:
-        'Supabase did not return a valid user identity.'
+      error: 'Invalid Supabase user identity.'
     };
   }
 
@@ -355,8 +491,7 @@ async function requireAdmin(req) {
   if (!response.ok) {
     return {
       status: 503,
-      error:
-        `Supabase admin_users lookup failed (HTTP ${response.status}). Verify SUPABASE_URL and service-role key.`
+      error: `Admin lookup failed (${response.status}).`
     };
   }
 
@@ -365,15 +500,13 @@ async function requireAdmin(req) {
   if (!Array.isArray(admins)) {
     return {
       status: 503,
-      error:
-        'Unexpected response from admin_users lookup.'
+      error: 'Unexpected admin lookup response.'
     };
   }
 
   const approved = admins.some(a =>
     a.is_active === true &&
-    normalizeEmail(a.email) ===
-      normalizeEmail(user.email) &&
+    normalizeEmail(a.email) === normalizeEmail(user.email) &&
     ['admin', 'super_admin'].includes(
       String(a.role || '').trim().toLowerCase()
     )
@@ -382,23 +515,24 @@ async function requireAdmin(req) {
   if (!approved) {
     return {
       status: 403,
-      error:
-        'Signed-in Supabase user is not matched to an active admin_users account. Verify you logged into the same Supabase project configured for bluevera-app.'
+      error: 'Active BlueVera administrator required.'
     };
   }
 
   return { ok: true };
 }
 
-// Retrieve listings and pagination information
-// from Spark ARMLS.
+
+// ==========================================
+// SPARK ARMLS CONNECTION
+// ==========================================
 
 async function fetchSpark(
   params,
   includePagination = false
 ) {
-  const token =
-    process.env.SPARK_ACCESS_TOKEN;
+
+  const token = process.env.SPARK_ACCESS_TOKEN;
 
   if (!token) {
     throw new Error(
@@ -423,18 +557,16 @@ async function fetchSpark(
 
   if (!json) {
     throw new Error(
-      `Spark returned invalid JSON (HTTP ${response.status}).`
+      `Spark returned invalid JSON (${response.status}).`
     );
   }
 
-  if (
-    !response.ok ||
-    json?.D?.Success === false
-  ) {
+  if (!response.ok || json?.D?.Success === false) {
+
     throw new Error(
       json?.D?.Message ||
       json?.message ||
-      `Spark query rejected (HTTP ${response.status}).`
+      `Spark query rejected (${response.status}).`
     );
   }
 
@@ -453,9 +585,13 @@ async function fetchSpark(
   return results;
 }
 
-// Main API handler.
+
+// ==========================================
+// MAIN API HANDLER
+// ==========================================
 
 export default async function handler(req, res) {
+
   res.setHeader(
     'Cache-Control',
     'private, no-store'
@@ -466,8 +602,6 @@ export default async function handler(req, res) {
     'application/json; charset=utf-8'
   );
 
-  // Read-only API. No Supabase writes.
-
   if (req.method !== 'GET') {
     return res.status(405).json({
       success: false,
@@ -476,6 +610,7 @@ export default async function handler(req, res) {
   }
 
   try {
+
     const admin = await requireAdmin(req);
 
     if (!admin.ok) {
@@ -486,26 +621,28 @@ export default async function handler(req, res) {
     }
 
   } catch (err) {
+
     console.error(
-      'Sold history admin authorization failed:',
+      'Sold history authorization failed:',
       err?.message
     );
 
     return res.status(503).json({
       success: false,
-      error:
-        'Admin verification request failed. Check Vercel function logs.'
+      error: 'Admin verification failed.'
     });
   }
 
   try {
+
     const mls = String(
       req.query?.mls || ''
     ).trim();
 
-    // Single closed MLS listing lookup.
+    // INDIVIDUAL MLS LOOKUP
 
     if (mls) {
+
       if (!/^\d{5,12}$/.test(mls)) {
         return res.status(400).json({
           success: false,
@@ -526,35 +663,28 @@ export default async function handler(req, res) {
       if (!result) {
         return res.status(404).json({
           success: false,
-          error:
-            `MLS ${mls} not returned by Spark.`
+          error: `MLS ${mls} not returned by Spark.`
         });
       }
 
       const row = normalize(result);
 
       const isClosed =
-        String(row.status || '').toLowerCase() ===
-        'closed';
+        String(row.status || '').toLowerCase() === 'closed';
 
       return res.status(200).json({
         success: true,
-
         mode: 'SOLD_SINGLE_READ_ONLY',
-
         mls,
-
         isClosed,
-
         status: row.status,
-
         saved: false,
-
         row: isClosed ? row : null
       });
     }
 
-    // ZIP and extended Willo historical search.
+
+    // ZIP AND NEIGHBORHOOD SEARCH
 
     const zip = String(
       req.query?.zip || ''
@@ -571,8 +701,7 @@ export default async function handler(req, res) {
     if (!/^\d{5}$/.test(zip)) {
       return res.status(400).json({
         success: false,
-        error:
-          'Enter a five-digit ZIP code.'
+        error: 'Enter a five-digit ZIP code.'
       });
     }
 
@@ -584,17 +713,30 @@ export default async function handler(req, res) {
     ) {
       return res.status(400).json({
         success: false,
-        error:
-          'Invalid batch size or page.'
+        error: 'Invalid batch size or page.'
       });
     }
-
-    // Willo neighborhood configuration.
 
     const willo =
       req.query?.neighborhood === 'willo';
 
-    const from = willo
+    const coronado =
+      req.query?.neighborhood === 'coronado';
+
+    const neighborhood =
+      willo || coronado;
+
+    const classify =
+      coronado ? coronadoMatch : willoMatch;
+
+    if (req.query?.neighborhood && !neighborhood) {
+      return res.status(400).json({
+        success: false,
+        error: 'Unknown neighborhood.'
+      });
+    }
+
+    const from = neighborhood
       ? String(req.query?.from || '2011-01-01')
       : START_DATE;
 
@@ -608,14 +750,14 @@ export default async function handler(req, res) {
       }
     ).format(new Date());
 
-    const to = willo
+    const to = neighborhood
       ? String(req.query?.to || today)
       : END_DATE;
 
     if (
-      willo &&
+      neighborhood &&
       (
-        zip !== '85003' ||
+        zip !== (coronado ? '85006' : '85003') ||
         !validDate(from) ||
         !validDate(to) ||
         from > to ||
@@ -625,7 +767,7 @@ export default async function handler(req, res) {
       return res.status(400).json({
         success: false,
         error:
-          'Willo requires ZIP 85003 and a valid date range ending no later than today.'
+          'Neighborhood requires its configured ZIP and valid dates.'
       });
     }
 
@@ -641,27 +783,24 @@ export default async function handler(req, res) {
       _page: String(page),
       _expand: 'CustomFields',
       _pagination: '1',
-      ...(willo ? { _orderby: 'ListingId' } : {})
+      ...(neighborhood ? { _orderby: 'ListingId' } : {})
     });
 
-    const spark = await fetchSpark(
-      params,
-      true
-    );
+    const spark = await fetchSpark(params, true);
 
     const candidates = spark.results;
 
     const rows = (
-      willo
+      neighborhood
         ? candidates.filter(
-            r => willoMatch(r) === 'match'
+            r => classify(r) === 'match'
           )
         : candidates
     ).map(normalize);
 
-    const review = willo
+    const review = neighborhood
       ? candidates
-          .filter(r => willoMatch(r) === 'review')
+          .filter(r => classify(r) === 'review')
           .map(normalize)
           .map(({
             mls,
@@ -676,32 +815,32 @@ export default async function handler(req, res) {
           }))
       : [];
 
-    // Total matching sold MLS listings
-    // reported by Spark pagination.
-
     const rawTotal =
       spark.pagination?.TotalRows;
 
     const totalSold =
-      Number.isSafeInteger(Number(rawTotal)) &&
-      rawTotal != null
+      rawTotal != null &&
+      Number.isSafeInteger(Number(rawTotal))
         ? Number(rawTotal)
         : null;
 
     const totalPages =
       spark.pagination?.TotalPages != null &&
       Number.isSafeInteger(
-        Number(spark.pagination?.TotalPages)
+        Number(spark.pagination.TotalPages)
       )
         ? Number(spark.pagination.TotalPages)
         : null;
 
     return res.status(200).json({
+
       success: true,
 
-      mode: willo
-        ? 'SOLD_WILLO_HISTORY_READ_ONLY'
-        : 'SOLD_ZIP_HISTORY_READ_ONLY',
+      mode: coronado
+        ? 'SOLD_CORONADO_HISTORY_READ_ONLY'
+        : willo
+          ? 'SOLD_WILLO_HISTORY_READ_ONLY'
+          : 'SOLD_ZIP_HISTORY_READ_ONLY',
 
       zip,
 
@@ -736,7 +875,8 @@ export default async function handler(req, res) {
           ])
         ),
 
-      totalSold: willo ? null : totalSold,
+      totalSold:
+        neighborhood ? null : totalSold,
 
       totalPages,
 
@@ -749,6 +889,7 @@ export default async function handler(req, res) {
     });
 
   } catch (err) {
+
     console.error(
       'Sold history Spark lookup failed:',
       err?.message
@@ -756,9 +897,7 @@ export default async function handler(req, res) {
 
     return res.status(502).json({
       success: false,
-      error:
-        err?.message ||
-        'Spark lookup failed.'
+      error: err?.message || 'Spark lookup failed.'
     });
   }
 }
