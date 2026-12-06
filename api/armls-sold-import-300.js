@@ -1,13 +1,12 @@
 
  // Deploy as api/armls-sold-import-300.js
 // Controlled ZIP 85003 import: pages 1-3, 100 records/page.
-// Each request fetches exactly one Spark page and upserts it into Supabase.
 // Requires signed-in BlueVera administrator bearer token.
-// No raw MLS payloads, listing remarks or agent fields are persisted.
 
 const SB = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
 const KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const SPARK = process.env.SPARK_ACCESS_TOKEN;
+
 const ZIP = '85003';
 const FROM = '2021-10-15';
 const TO = '2026-10-15';
@@ -24,7 +23,8 @@ const FIELDS = {
   pool: ['Pool Yr Updated', 'Pool Partial/Full']
 };
 
-const normalizeEmail = x => String(x || '').trim().toLowerCase();
+const normalizeEmail = x =>
+  String(x || '').trim().toLowerCase();
 
 const textOrNull = x =>
   x == null || String(x).trim() === ''
@@ -40,7 +40,10 @@ const num = x =>
 
 const year = x => {
   const n = num(x);
-  return Number.isInteger(n) && n >= 1800 && n <= 2027
+
+  return Number.isInteger(n) &&
+    n >= 1800 &&
+    n <= 2027
     ? n
     : null;
 };
@@ -144,11 +147,33 @@ async function authenticatedAdmin(req) {
   }
 }
 
+function firstNumber(values, predicate) {
+  for (const value of values) {
+    if (
+      typeof value !== 'number' &&
+      typeof value !== 'string'
+    ) continue;
+
+    const n = num(
+      typeof value === 'string'
+        ? value.replace(/,/g, '')
+        : value
+    );
+
+    if (n !== null && predicate(n)) {
+      return n;
+    }
+  }
+
+  return null;
+}
+
 function mapRecord(record) {
   const f = record.StandardFields || record;
   const custom = record.CustomFields || f.CustomFields || {};
 
   const mls = textOrNull(f.ListingId || f.MlsId);
+
   if (!mls) return null;
 
   const addr =
@@ -169,26 +194,71 @@ function mapRecord(record) {
     city: textOrNull(f.City),
     state: textOrNull(f.StateOrProvince),
     zip_code: textOrNull(f.PostalCode),
+
     parcel_number: textOrNull(
       f.ParcelNumber || f.TaxParcelId
     ),
+
     property_type: textOrNull(f.PropertyType),
+
     year_built: year(f.YearBuilt),
-    living_area_sqft: num(
-      f.LivingArea || f.BuildingAreaTotal
-    ),
+
+    // Historical MLS living square footage.
+    // BuildingAreaTotal is the ARMLS fallback.
+    living_area_sqft: firstNumber([
+      f.LivingArea,
+      f.LivingAreaSqFt,
+      f.LivingAreaSquareFeet,
+      deepFind(custom, 'Approx SQFT'),
+      deepFind(custom, 'Approx SqFt'),
+      deepFind(custom, 'Living SqFt'),
+      deepFind(custom, 'Living Area'),
+      f.BuildingAreaTotal
+    ], n => n > 0 && n < 1000000),
+
+    // Historical MLS lot square footage.
+    lot_sqft: firstNumber([
+      f.LotSizeSquareFeet,
+      deepFind(custom, 'Approx Lot SqFt'),
+      /^(square feet|sq\.?\s*ft\.?|sqft)$/i.test(
+        String(f.LotSizeUnits || '').trim()
+      )
+        ? f.LotSizeArea
+        : null
+    ], n => n > 0),
+
+    // Bedrooms.
+    bedrooms: firstNumber([
+      f.BedsTotal,
+      f.BedroomsTotal,
+      deepFind(custom, '# Bedrooms')
+    ], n => Number.isInteger(n) && n >= 0),
+
+    // Bathrooms.
+    bathrooms_total: firstNumber([
+      f.BathsTotal,
+      f.BathroomsTotalInteger,
+      deepFind(custom, 'Total Bathrooms')
+    ], n => n >= 0),
+
     sold_date:
       /^\d{4}-\d{2}-\d{2}/.test(String(f.CloseDate || ''))
         ? String(f.CloseDate).slice(0, 10)
         : null,
+
     sold_price: num(f.ClosePrice),
+
     listing_status: textOrNull(
       f.StandardStatus || f.MlsStatus
     ),
+
     updated_at: new Date().toISOString()
   };
 
-  for (const [field, [yearLabel, scopeLabel]] of Object.entries(FIELDS)) {
+  // Historical system and improvement information.
+  for (const [field, [yearLabel, scopeLabel]]
+    of Object.entries(FIELDS)) {
+
     row[field] = textOrNull(
       deepFind(custom, scopeLabel)
     );
@@ -376,7 +446,36 @@ export default async function handler(req, res) {
       );
     }
 
-    const written = await supabaseUpsert(mapped);
+    // Preserve previously populated dimensions when
+    // Spark returns missing or masked values.
+
+    const groups = new Map();
+
+    for (const row of mapped) {
+      for (const key of [
+        'living_area_sqft',
+        'lot_sqft',
+        'bedrooms',
+        'bathrooms_total'
+      ]) {
+        if (row[key] === null) delete row[key];
+      }
+
+      const signature = Object.keys(row).sort().join(',');
+
+      if (!groups.has(signature)) {
+        groups.set(signature, []);
+      }
+
+      groups.get(signature).push(row);
+    }
+
+    const written = [];
+
+    for (const group of groups.values()) {
+      written.push(...await supabaseUpsert(group));
+    }
+
     const verified = await countSaved(keys);
 
     if (verified !== 100) {
@@ -394,12 +493,32 @@ export default async function handler(req, res) {
       upserted: written.length,
       verified,
       sparkReportedTotal: fetched.total,
+
+      dimensionCoverage: {
+        livingSqft: mapped.filter(
+          r => r.living_area_sqft != null
+        ).length,
+
+        lotSqft: mapped.filter(
+          r => r.lot_sqft != null
+        ).length,
+
+        bedrooms: mapped.filter(
+          r => r.bedrooms != null
+        ).length,
+
+        bathrooms: mapped.filter(
+          r => r.bathrooms_total != null
+        ).length
+      },
+
       listingsWithImprovements:
         mapped.filter(row =>
           Object.keys(FIELDS).some(
             k => row[k] || row[`${k}_year`]
           )
         ).length,
+
       note:
         'Batch stored in Supabase; rerunning this page ' +
         'updates matching MLS numbers.'
