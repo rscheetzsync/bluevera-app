@@ -1,6 +1,6 @@
 
  // BlueVera ARMLS sold history
-// Five-year, read-only admin diagnostic.
+// ZIP and Willo neighborhood read-only admin diagnostic.
 // Deploy to: api/armls-sold-history-test.js
 // Browser must send Authorization: Bearer <Supabase access token>.
 // NEVER expose Supabase service-role or Spark credentials in browser code.
@@ -129,8 +129,27 @@ function normalize(record) {
     yearBuilt: yearOrNull(f.YearBuilt),
 
     sqft: numberOrNull(
-      f.LivingArea || f.BuildingAreaTotal
+      numberOrNull(f.LivingArea) ??
+      numberOrNull(f.BuildingAreaTotal) ??
+      numberOrNull(deepFind(custom, 'Approx SQFT'))
     ),
+
+    lotSqft:
+      numberOrNull(f.LotSizeSquareFeet) ??
+      numberOrNull(deepFind(custom, 'Approx Lot SqFt')),
+
+    bedrooms:
+      numberOrNull(f.BedsTotal) ??
+      numberOrNull(f.BedroomsTotal) ??
+      numberOrNull(deepFind(custom, '# Bedrooms')),
+
+    bathrooms:
+      numberOrNull(f.BathsTotal) ??
+      numberOrNull(f.BathroomsTotalInteger) ??
+      numberOrNull(deepFind(custom, 'Total Bathrooms')),
+
+    propertySubType:
+      stringOrNull(f.PropertySubType),
 
     status: stringOrNull(
       f.StandardStatus || f.MlsStatus
@@ -146,6 +165,113 @@ function normalize(record) {
 
     updateCount: Object.keys(updates).length
   };
+}
+
+// Phoenix address-grid screening for the selected Willo rectangle.
+// Boundary streets and unrecognized addresses require manual review.
+
+function willoMatch(record) {
+  const f = record.StandardFields || record;
+
+  const sub = String(
+    f.PropertySubType || ''
+  ).trim().toLowerCase();
+
+  if (sub && sub !== 'single family residence') {
+    return 'outside';
+  }
+
+  if (!sub) return 'review';
+
+  if (String(f.City || '').toLowerCase() !== 'phoenix') {
+    return 'review';
+  }
+
+  const n = Number(
+    f.StreetNumberInteger || f.StreetNumber
+  );
+
+  const dir = String(
+    f.StreetDirPrefix || ''
+  ).toUpperCase();
+
+  const street = String(
+    f.StreetName || ''
+  ).trim().toUpperCase();
+
+  const suffix = String(
+    f.StreetSuffix || ''
+  ).toUpperCase();
+
+  if (!Number.isInteger(n) || n <= 0 || !street) {
+    return 'review';
+  }
+
+  if (dir === 'W') {
+    if (n >= 700) return 'outside';
+
+    if (['THOMAS', 'MCDOWELL'].includes(street)) {
+      return 'review';
+    }
+
+    const cross = [
+      'EDGEMONT',
+      'WINDSOR',
+      'CAMBRIDGE',
+      'WILSHIRE',
+      'LEWIS',
+      'VERNON',
+      'MONTE VISTA',
+      'CYPRESS',
+      'HOLLY',
+      'PALM',
+      'GRANADA',
+      'CORONADO',
+      'ALMERIA',
+      'ENCANTO',
+      'VIRGINIA'
+    ];
+
+    return cross.includes(street)
+      ? 'match'
+      : 'review';
+  }
+
+  if (dir === 'N') {
+    if (n < 1600 || n >= 2900) {
+      return 'outside';
+    }
+
+    if (
+      street === 'CENTRAL' ||
+      /^7(?:TH)?$/.test(street)
+    ) {
+      return 'review';
+    }
+
+    if (
+      /^[1-6](?:ST|ND|RD|TH)?$/.test(street) &&
+      ['AVE', 'AVENUE'].includes(suffix)
+    ) {
+      return 'match';
+    }
+
+    if (['ST', 'STREET'].includes(suffix)) {
+      return 'outside';
+    }
+
+    return 'review';
+  }
+
+  return ['E', 'S'].includes(dir)
+    ? 'outside'
+    : 'review';
+}
+
+function validDate(s) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) &&
+    !Number.isNaN(Date.parse(s)) &&
+    new Date(s).toISOString().slice(0, 10) === s;
 }
 
 // Verify existing BlueVera administrator login.
@@ -428,7 +554,7 @@ export default async function handler(req, res) {
       });
     }
 
-    // Five-year sold-property ZIP search.
+    // ZIP and extended Willo historical search.
 
     const zip = String(
       req.query?.zip || ''
@@ -463,18 +589,59 @@ export default async function handler(req, res) {
       });
     }
 
+    // Willo neighborhood configuration.
+
+    const willo =
+      req.query?.neighborhood === 'willo';
+
+    const from = willo
+      ? String(req.query?.from || '2011-01-01')
+      : START_DATE;
+
+    const today = new Intl.DateTimeFormat(
+      'en-CA',
+      {
+        timeZone: 'America/Phoenix',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }
+    ).format(new Date());
+
+    const to = willo
+      ? String(req.query?.to || today)
+      : END_DATE;
+
+    if (
+      willo &&
+      (
+        zip !== '85003' ||
+        !validDate(from) ||
+        !validDate(to) ||
+        from > to ||
+        to > today
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        error:
+          'Willo requires ZIP 85003 and a valid date range ending no later than today.'
+      });
+    }
+
     const filter =
       `StandardStatus Eq 'Closed' ` +
       `And PostalCode Eq '${zip}' ` +
-      `And CloseDate Ge ${START_DATE} ` +
-      `And CloseDate Le ${END_DATE}`;
+      `And CloseDate Ge ${from} ` +
+      `And CloseDate Le ${to}`;
 
     const params = new URLSearchParams({
       _filter: filter,
       _limit: String(limit),
       _page: String(page),
       _expand: 'CustomFields',
-      _pagination: '1'
+      _pagination: '1',
+      ...(willo ? { _orderby: 'ListingId' } : {})
     });
 
     const spark = await fetchSpark(
@@ -482,7 +649,32 @@ export default async function handler(req, res) {
       true
     );
 
-    const rows = spark.results.map(normalize);
+    const candidates = spark.results;
+
+    const rows = (
+      willo
+        ? candidates.filter(
+            r => willoMatch(r) === 'match'
+          )
+        : candidates
+    ).map(normalize);
+
+    const review = willo
+      ? candidates
+          .filter(r => willoMatch(r) === 'review')
+          .map(normalize)
+          .map(({
+            mls,
+            address,
+            propertySubType,
+            closeDate
+          }) => ({
+            mls,
+            address,
+            propertySubType,
+            closeDate
+          }))
+      : [];
 
     // Total matching sold MLS listings
     // reported by Spark pagination.
@@ -497,6 +689,7 @@ export default async function handler(req, res) {
         : null;
 
     const totalPages =
+      spark.pagination?.TotalPages != null &&
       Number.isSafeInteger(
         Number(spark.pagination?.TotalPages)
       )
@@ -506,7 +699,9 @@ export default async function handler(req, res) {
     return res.status(200).json({
       success: true,
 
-      mode: 'SOLD_ZIP_HISTORY_READ_ONLY',
+      mode: willo
+        ? 'SOLD_WILLO_HISTORY_READ_ONLY'
+        : 'SOLD_ZIP_HISTORY_READ_ONLY',
 
       zip,
 
@@ -514,11 +709,17 @@ export default async function handler(req, res) {
 
       limit,
 
-      from: START_DATE,
+      from,
 
-      to: END_DATE,
+      to,
 
       fetched: rows.length,
+
+      scanned: candidates.length,
+
+      review,
+
+      candidateTotal: totalSold,
 
       matchedUpdates:
         rows.filter(
@@ -535,14 +736,14 @@ export default async function handler(req, res) {
           ])
         ),
 
-      totalSold,
+      totalSold: willo ? null : totalSold,
 
       totalPages,
 
       hasNextPage:
         totalPages !== null
           ? page < totalPages
-          : rows.length === limit,
+          : candidates.length === limit,
 
       rows
     });
