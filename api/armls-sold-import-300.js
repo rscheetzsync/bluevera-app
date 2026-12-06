@@ -1,18 +1,25 @@
 
-// BlueVera ARMLS Willo Historical Import
-// Deploy as api/armls-sold-import-300.js
-// 38 candidate batches, 100 records per page.
-// Administrator authentication required.
-// Preview before committing to Supabase.
-// No public map or Disclosure Rating changes.
+import { createHash } from 'node:crypto';
 
-const SB = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
+// BlueVera Coronado Historical MLS Import
+// First 30 batches only.
+// ZIP 85006 | January 1, 2011 – December 5, 2026
+// Administrator access required.
+
+const SB = String(
+  process.env.SUPABASE_URL || ''
+).replace(/\/$/, '');
+
 const KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const SPARK = process.env.SPARK_ACCESS_TOKEN;
 
-const ZIP = '85003';
+const ZIP = '85006';
 const FROM = '2011-01-01';
 const TO = '2026-12-05';
+
+const MAX_PAGES = 30;
+const EXPECTED_TOTAL = 6687;
+const PAGE_SIZE = 100;
 
 const FIELDS = {
   flooring: ['Floor Yr Updated', 'Floor Partial/Full'],
@@ -41,53 +48,80 @@ const num = x =>
     ? null
     : Number(x);
 
-const year = x => {
+function year(x) {
   const n = num(x);
 
-  return Number.isInteger(n) && n >= 1800 && n <= 2027
-    ? n
-    : null;
-};
+  return Number.isInteger(n) &&
+    n >= 1800 &&
+    n <= 2027
+      ? n
+      : null;
+}
 
 function deepFind(obj, key) {
-  if (!obj || typeof obj !== 'object') return null;
+
+  if (!obj || typeof obj !== 'object') {
+    return null;
+  }
 
   if (Object.prototype.hasOwnProperty.call(obj, key)) {
     return obj[key];
   }
 
-  for (const v of Object.values(obj)) {
-    const x = deepFind(v, key);
+  for (const value of Object.values(obj)) {
 
-    if (x != null) return x;
+    const hit = deepFind(value, key);
+
+    if (hit != null) return hit;
   }
 
   return null;
 }
 
-function encodeResponse(res, status, payload) {
-  return res.status(status).json(payload);
+function firstNumber(values, predicate) {
+
+  for (const value of values) {
+
+    if (
+      typeof value !== 'number' &&
+      typeof value !== 'string'
+    ) continue;
+
+    const n = num(
+      typeof value === 'string'
+        ? value.replace(/,/g, '')
+        : value
+    );
+
+    if (n !== null && predicate(n)) {
+      return n;
+    }
+  }
+
+  return null;
 }
 
+
 // ==========================================
-// ADMINISTRATOR AUTHENTICATION
+// ADMIN AUTHENTICATION
 // ==========================================
 
 async function authenticatedAdmin(req) {
+
   const bearer = /^Bearer\s+(.+)$/i.exec(
     String(req.headers.authorization || '')
   );
 
   if (!bearer) {
     throw Object.assign(
-      new Error('Sign in to the BlueVera admin dashboard.'),
+      new Error('BlueVera admin login required.'),
       { status: 401 }
     );
   }
 
   if (!SB || !KEY) {
     throw Object.assign(
-      new Error('Supabase server environment is missing.'),
+      new Error('Supabase environment is missing.'),
       { status: 503 }
     );
   }
@@ -99,6 +133,7 @@ async function authenticatedAdmin(req) {
         apikey: KEY,
         Authorization: `Bearer ${bearer[1]}`
       },
+
       signal: AbortSignal.timeout(10000)
     }
   );
@@ -119,24 +154,25 @@ async function authenticatedAdmin(req) {
     );
   }
 
-  const adminsRes = await fetch(
+  const adminsResponse = await fetch(
     `${SB}/rest/v1/admin_users?select=email,role,is_active&is_active=eq.true&limit=100`,
     {
       headers: {
         apikey: KEY,
         Authorization: `Bearer ${KEY}`
       },
+
       signal: AbortSignal.timeout(10000)
     }
   );
 
-  if (!adminsRes.ok) {
+  if (!adminsResponse.ok) {
     throw new Error(
-      `Admin lookup failed: ${adminsRes.status}`
+      'Admin lookup failed.'
     );
   }
 
-  const admins = await adminsRes.json();
+  const admins = await adminsResponse.json();
 
   const approved =
     Array.isArray(admins) &&
@@ -144,49 +180,27 @@ async function authenticatedAdmin(req) {
       a.is_active === true &&
       normalizeEmail(a.email) === normalizeEmail(user.email) &&
       ['admin', 'super_admin'].includes(
-        String(a.role || '').toLowerCase()
+        String(a.role || '').trim().toLowerCase()
       )
     );
 
   if (!approved) {
     throw Object.assign(
-      new Error('Access denied: active administrator required.'),
+      new Error('Active BlueVera administrator required.'),
       { status: 403 }
     );
   }
+
+  return user;
 }
 
-// ==========================================
-// NUMERIC FIELD FALLBACKS
-// ==========================================
-
-function firstNumber(values, predicate) {
-  for (const value of values) {
-
-    if (
-      typeof value !== 'number' &&
-      typeof value !== 'string'
-    ) continue;
-
-    const n = num(
-      typeof value === 'string'
-        ? value.replace(/,/g, '')
-        : value
-    );
-
-    if (n !== null && predicate(n)) return n;
-  }
-
-  return null;
-}
 
 // ==========================================
-// WILLO NEIGHBORHOOD FILTER
-// Thomas Road to McDowell Road
-// 7th Avenue to Central Avenue
+// CORONADO NEIGHBORHOOD FILTER
 // ==========================================
 
-function willoMatch(record) {
+function coronadoMatch(record) {
+
   const f = record.StandardFields || record;
 
   const sub = String(
@@ -197,10 +211,9 @@ function willoMatch(record) {
     return 'outside';
   }
 
-  if (!sub) return 'review';
-
   if (
-    String(f.City || '').toLowerCase() !== 'phoenix'
+    !sub ||
+    String(f.City || '').trim().toLowerCase() !== 'phoenix'
   ) {
     return 'review';
   }
@@ -211,7 +224,7 @@ function willoMatch(record) {
 
   const dir = String(
     f.StreetDirPrefix || ''
-  ).toUpperCase();
+  ).trim().toUpperCase();
 
   const street = String(
     f.StreetName || ''
@@ -219,27 +232,36 @@ function willoMatch(record) {
 
   const suffix = String(
     f.StreetSuffix || ''
-  ).toUpperCase();
+  ).trim().toUpperCase();
 
   if (!Number.isInteger(n) || n <= 0 || !street) {
     return 'review';
   }
 
-  if (dir === 'W') {
+  if (dir === 'E') {
 
-    if (n >= 700) return 'outside';
+    if (n < 700 || n >= 1600) {
+      return 'outside';
+    }
 
-    if (['THOMAS', 'MCDOWELL'].includes(street)) {
+    if (
+      ['THOMAS', 'MCDOWELL'].includes(street) ||
+      n === 700
+    ) {
       return 'review';
     }
 
     const cross = [
-      'EDGEMONT',
-      'WINDSOR',
+      'VIRGINIA',
       'CAMBRIDGE',
+      'WINDSOR',
       'WILSHIRE',
       'LEWIS',
       'VERNON',
+      'YALE',
+      'OAK',
+      'SHERIDAN',
+      'ROANOKE',
       'MONTE VISTA',
       'CYPRESS',
       'HOLLY',
@@ -248,7 +270,7 @@ function willoMatch(record) {
       'CORONADO',
       'ALMERIA',
       'ENCANTO',
-      'VIRGINIA'
+      'EDGEMONT'
     ];
 
     return cross.includes(street)
@@ -262,37 +284,39 @@ function willoMatch(record) {
       return 'outside';
     }
 
+    const numbered =
+      /^(\d+)(?:ST|ND|RD|TH)?$/.exec(street);
+
     if (
-      street === 'CENTRAL' ||
-      /^7(?:TH)?$/.test(street)
+      !numbered ||
+      !['ST', 'STREET'].includes(suffix)
     ) {
       return 'review';
     }
 
-    if (
-      /^[1-6](?:ST|ND|RD|TH)?$/.test(street) &&
-      ['AVE', 'AVENUE'].includes(suffix)
-    ) {
-      return 'match';
+    const k = Number(numbered[1]);
+
+    if (k === 7 || k === 16 || n === 1600) {
+      return 'review';
     }
 
-    if (['ST', 'STREET'].includes(suffix)) {
-      return 'outside';
-    }
-
-    return 'review';
+    return k >= 8 && k <= 15
+      ? 'match'
+      : 'outside';
   }
 
-  return ['E', 'S'].includes(dir)
+  return ['W', 'S'].includes(dir)
     ? 'outside'
     : 'review';
 }
 
+
 // ==========================================
-// MAP ARMLS FIELDS TO SUPABASE
+// MLS DATABASE FIELD MAPPING
 // ==========================================
 
 function mapRecord(record) {
+
   const f = record.StandardFields || record;
 
   const custom =
@@ -308,33 +332,35 @@ function mapRecord(record) {
 
   const addr =
     textOrNull(f.UnparsedAddress) ||
-    textOrNull(
-      [
-        f.StreetNumber,
-        f.StreetDirPrefix,
-        f.StreetName,
-        f.StreetSuffix
-      ].filter(Boolean).join(' ')
-    );
+    textOrNull([
+      f.StreetNumber,
+      f.StreetDirPrefix,
+      f.StreetName,
+      f.StreetSuffix
+    ].filter(Boolean).join(' '));
 
   const row = {
 
     listing_key:
       textOrNull(f.ListingKey || record.Id),
 
-    mls_number: mls,
+    mls_number:
+      mls,
 
-    property_address: addr,
+    property_address:
+      addr,
 
-    city: textOrNull(f.City),
+    city:
+      textOrNull(f.City),
 
-    state: textOrNull(f.StateOrProvince),
+    state:
+      textOrNull(f.StateOrProvince),
 
-    zip_code: textOrNull(f.PostalCode),
+    zip_code:
+      textOrNull(f.PostalCode),
 
-    parcel_number: textOrNull(
-      f.ParcelNumber || f.TaxParcelId
-    ),
+    parcel_number:
+      textOrNull(f.ParcelNumber || f.TaxParcelId),
 
     property_type:
       textOrNull(f.PropertyType),
@@ -342,50 +368,42 @@ function mapRecord(record) {
     year_built:
       year(f.YearBuilt),
 
-    // Living square footage
+    living_area_sqft:
+      firstNumber([
+        f.LivingArea,
+        f.LivingAreaSqFt,
+        f.LivingAreaSquareFeet,
+        deepFind(custom, 'Approx SQFT'),
+        deepFind(custom, 'Approx SqFt'),
+        deepFind(custom, 'Living SqFt'),
+        deepFind(custom, 'Living Area'),
+        f.BuildingAreaTotal
+      ], n => n > 0 && n < 1000000),
 
-    living_area_sqft: firstNumber([
-      f.LivingArea,
-      f.LivingAreaSqFt,
-      f.LivingAreaSquareFeet,
-      deepFind(custom, 'Approx SQFT'),
-      deepFind(custom, 'Approx SqFt'),
-      deepFind(custom, 'Living SqFt'),
-      deepFind(custom, 'Living Area'),
-      f.BuildingAreaTotal
-    ], n => n > 0 && n < 1000000),
+    lot_sqft:
+      firstNumber([
+        f.LotSizeSquareFeet,
+        deepFind(custom, 'Approx Lot SqFt'),
+        /^(square feet|sq\.?\s*ft\.?|sqft)$/i.test(
+          String(f.LotSizeUnits || '').trim()
+        )
+          ? f.LotSizeArea
+          : null
+      ], n => n > 0),
 
-    // Lot square footage
+    bedrooms:
+      firstNumber([
+        f.BedsTotal,
+        f.BedroomsTotal,
+        deepFind(custom, '# Bedrooms')
+      ], n => Number.isInteger(n) && n >= 0),
 
-    lot_sqft: firstNumber([
-      f.LotSizeSquareFeet,
-      deepFind(custom, 'Approx Lot SqFt'),
-
-      /^(square feet|sq\.?\s*ft\.?|sqft)$/i.test(
-        String(f.LotSizeUnits || '').trim()
-      )
-        ? f.LotSizeArea
-        : null
-
-    ], n => n > 0),
-
-    // Bedrooms
-
-    bedrooms: firstNumber([
-      f.BedsTotal,
-      f.BedroomsTotal,
-      deepFind(custom, '# Bedrooms')
-    ], n => Number.isInteger(n) && n >= 0),
-
-    // Bathrooms
-
-    bathrooms_total: firstNumber([
-      f.BathsTotal,
-      f.BathroomsTotalInteger,
-      deepFind(custom, 'Total Bathrooms')
-    ], n => n >= 0),
-
-    // Historical sale
+    bathrooms_total:
+      firstNumber([
+        f.BathsTotal,
+        f.BathroomsTotalInteger,
+        deepFind(custom, 'Total Bathrooms')
+      ], n => n >= 0),
 
     sold_date:
       /^\d{4}-\d{2}-\d{2}/.test(
@@ -397,15 +415,12 @@ function mapRecord(record) {
     sold_price:
       num(f.ClosePrice),
 
-    listing_status: textOrNull(
-      f.StandardStatus || f.MlsStatus
-    ),
+    listing_status:
+      textOrNull(f.StandardStatus || f.MlsStatus),
 
     updated_at:
       new Date().toISOString()
   };
-
-  // Historical reported improvements
 
   for (
     const [field, [yearLabel, scopeLabel]]
@@ -424,8 +439,9 @@ function mapRecord(record) {
   return row;
 }
 
+
 // ==========================================
-// RETRIEVE ARMLS HISTORICAL PAGE
+// RETRIEVE SPARK PAGE
 // ==========================================
 
 async function sparkPage(page) {
@@ -444,88 +460,50 @@ async function sparkPage(page) {
 
   const params = new URLSearchParams({
     _filter: filter,
-    _limit: '100',
+    _limit: String(PAGE_SIZE),
     _page: String(page),
     _expand: 'CustomFields',
     _pagination: '1',
     _orderby: 'ListingId'
   });
 
-  const reply = await fetch(
+  const response = await fetch(
     `https://replication.sparkapi.com/v1/listings?${params}`,
     {
       headers: {
         Authorization: `Bearer ${SPARK}`,
         Accept: 'application/json'
       },
+
       signal: AbortSignal.timeout(26000)
     }
   );
 
-  const json = await reply.json()
+  const json = await response.json()
     .catch(() => null);
 
   if (
-    !reply.ok ||
+    !response.ok ||
     json?.D?.Success === false ||
     !Array.isArray(json?.D?.Results)
   ) {
+
     throw new Error(
-      `Spark lookup failed (${reply.status}): ` +
+      `Spark lookup failed (${response.status}): ` +
       `${json?.D?.Message || json?.message || 'Invalid response'}`
     );
   }
 
   return {
     results: json.D.Results,
-
-    total:
-      num(json.D.Pagination?.TotalRows),
-
-    totalPages:
-      num(json.D.Pagination?.TotalPages)
+    total: num(json.D.Pagination?.TotalRows),
+    totalPages: num(json.D.Pagination?.TotalPages)
   };
 }
 
-// ==========================================
-// SUPABASE UPSERT
-// ==========================================
-
-async function supabaseUpsert(rows) {
-
-  const response = await fetch(
-    `${SB}/rest/v1/armls_sold_properties?on_conflict=mls_number`,
-    {
-      method: 'POST',
-
-      headers: {
-        apikey: KEY,
-        Authorization: `Bearer ${KEY}`,
-        'Content-Type': 'application/json',
-        Prefer: 'resolution=merge-duplicates,return=representation'
-      },
-
-      body: JSON.stringify(rows),
-
-      signal: AbortSignal.timeout(25000)
-    }
-  );
-
-  const data = await response.json()
-    .catch(() => null);
-
-  if (!response.ok || !Array.isArray(data)) {
-    throw new Error(
-      `Supabase upsert failed (${response.status}): ` +
-      `${JSON.stringify(data)?.slice(0, 600) || 'No response'}`
-    );
-  }
-
-  return data;
-}
 
 // ==========================================
-// VERIFY SAVED MLS RECORDS
+// PROTECT AND VERIFY EXISTING RECORDS
 // ==========================================
 
 async function countSaved(numbers) {
@@ -536,13 +514,11 @@ async function countSaved(numbers) {
 
     const clause = numbers
       .slice(i, i + 50)
-      .map(x =>
-        `"${String(x).replace(/["\\]/g, '')}"`
-      )
+      .map(x => `"${String(x).replace(/["\\]/g, '')}"`)
       .join(',');
 
     const params = new URLSearchParams({
-      select: 'mls_number',
+      select: 'mls_number,zip_code',
       mls_number: `in.(${clause})`,
       limit: '50'
     });
@@ -554,6 +530,7 @@ async function countSaved(numbers) {
           apikey: KEY,
           Authorization: `Bearer ${KEY}`
         },
+
         signal: AbortSignal.timeout(12000)
       }
     );
@@ -566,14 +543,67 @@ async function countSaved(numbers) {
 
     const rows = await response.json();
 
+    if (!Array.isArray(rows)) {
+      throw new Error('Invalid database response.');
+    }
+
+    if (rows.some(row => row.zip_code !== ZIP)) {
+      throw new Error(
+        'Existing MLS number belongs to another ZIP. Import stopped.'
+      );
+    }
+
     present += rows.length;
   }
 
   return present;
 }
 
+
 // ==========================================
-// MAIN API HANDLER
+// SUPABASE UPSERT
+// ==========================================
+
+async function supabaseUpsert(rows) {
+
+  if (!rows.length) return [];
+
+  const response = await fetch(
+    `${SB}/rest/v1/armls_sold_properties?on_conflict=mls_number`,
+    {
+      method: 'POST',
+
+      headers: {
+        apikey: KEY,
+        Authorization: `Bearer ${KEY}`,
+        'Content-Type': 'application/json',
+        Prefer:
+          'resolution=merge-duplicates,return=representation'
+      },
+
+      body: JSON.stringify(rows),
+
+      signal: AbortSignal.timeout(25000)
+    }
+  );
+
+  const data = await response.json()
+    .catch(() => null);
+
+  if (!response.ok || !Array.isArray(data)) {
+
+    throw new Error(
+      `Supabase upsert failed (${response.status}): ` +
+      `${JSON.stringify(data)?.slice(0, 600) || 'No response'}`
+    );
+  }
+
+  return data;
+}
+
+
+// ==========================================
+// MAIN CORONADO IMPORT HANDLER
 // ==========================================
 
 export default async function handler(req, res) {
@@ -583,9 +613,14 @@ export default async function handler(req, res) {
     'private, no-store'
   );
 
+  res.setHeader(
+    'Content-Type',
+    'application/json; charset=utf-8'
+  );
+
   if (req.method !== 'POST') {
 
-    return encodeResponse(res, 405, {
+    return res.status(405).json({
       success: false,
       error: 'POST only.'
     });
@@ -600,46 +635,44 @@ export default async function handler(req, res) {
     if (
       !Number.isInteger(page) ||
       page < 1 ||
-      page > 38
+      page > MAX_PAGES
     ) {
 
-      return encodeResponse(res, 400, {
+      return res.status(400).json({
         success: false,
-        error:
-          'Allowed Willo candidate pages: 1–38.'
+        error: 'Allowed Coronado candidate pages: 1–30.'
       });
     }
 
-    // Preview by default.
-    // Database writes require explicit commit.
+    const commit =
+      req.body?.commit === true;
 
-    const commit = req.body?.commit === true;
+    const fetched =
+      await sparkPage(page);
 
-    const fetched = await sparkPage(page);
-
-    const expected = page === 38 ? 47 : 100;
+    // Confirm original search candidate count.
 
     if (
-      fetched.total !== 3747 ||
-      fetched.results.length !== expected
+      fetched.total !== EXPECTED_TOTAL ||
+      fetched.results.length !== PAGE_SIZE
     ) {
+
       throw new Error(
-        'Spark candidate count changed from the verified search. ' +
-        'No records saved. Repeat the read-only search before importing.'
+        'Spark candidate count changed. Repeat the read-only search before importing.'
       );
     }
 
     const matched = fetched.results.filter(
-      r => willoMatch(r) === 'match'
+      r => coronadoMatch(r) === 'match'
     );
 
     const review = fetched.results.filter(
-      r => willoMatch(r) === 'review'
+      r => coronadoMatch(r) === 'review'
     ).length;
 
     const mapped = matched.map(mapRecord);
 
-    // Reject incomplete or out-of-scope listings.
+    // Validate every property before allowing writes.
 
     if (
       mapped.some(x =>
@@ -655,94 +688,84 @@ export default async function handler(req, res) {
     ) {
 
       throw new Error(
-        'Incomplete or out-of-scope matched listing; no records saved.'
+        'Incomplete or out-of-scope listing. No records saved.'
       );
     }
 
-    const keys = mapped.map(
-      x => x.mls_number
-    );
+    const keys =
+      mapped.map(x => x.mls_number);
 
     if (new Set(keys).size !== keys.length) {
 
       throw new Error(
-        'Duplicate MLS numbers; no records saved.'
+        'Duplicate MLS numbers found. No records saved.'
       );
     }
 
-    // Report dimension completeness.
-
-    const coverage = {
+    const dimensionCoverage = {
 
       livingSqft:
-        mapped.filter(
-          r => r.living_area_sqft != null
-        ).length,
+        mapped.filter(r => r.living_area_sqft != null).length,
 
       lotSqft:
-        mapped.filter(
-          r => r.lot_sqft != null
-        ).length,
+        mapped.filter(r => r.lot_sqft != null).length,
 
       bedrooms:
-        mapped.filter(
-          r => r.bedrooms != null
-        ).length,
+        mapped.filter(r => r.bedrooms != null).length,
 
       bathrooms:
-        mapped.filter(
-          r => r.bathrooms_total != null
-        ).length
+        mapped.filter(r => r.bathrooms_total != null).length
     };
 
+    // ==========================================
     // READ-ONLY PREVIEW
+    // ==========================================
 
     if (!commit) {
 
-      return encodeResponse(res, 200, {
+      return res.status(200).json({
+
         success: true,
 
         mode: 'preview',
 
+        neighborhood: 'Coronado',
+
+        zip: ZIP,
+
         page,
 
-        scanned:
-          fetched.results.length,
+        scanned: fetched.results.length,
 
-        matched:
-          mapped.length,
+        matched: mapped.length,
 
         review,
 
-        dimensionCoverage:
-          coverage,
+        dimensionCoverage,
 
-        mlsNumbers:
-          keys
+        mlsNumbers: keys
       });
     }
 
-    // Confirm current MLS numbers match preview.
+    // Require the previewed MLS numbers to match.
 
     if (
       !Array.isArray(req.body?.expectedMls) ||
-
-      JSON.stringify(
-        [...req.body.expectedMls].sort()
-      ) !==
-
-      JSON.stringify(
-        [...keys].sort()
-      )
+      JSON.stringify([...req.body.expectedMls].sort()) !==
+      JSON.stringify([...keys].sort())
     ) {
 
       throw new Error(
-        'Preview MLS numbers do not match current page; no records saved.'
+        'Preview MLS numbers do not match current page. No records saved.'
       );
     }
 
-    // Preserve existing information.
-    // Missing incoming values do not erase stored values.
+    // Protect existing records assigned to another ZIP.
+
+    await countSaved(keys);
+
+    // Preserve populated database fields when the
+    // incoming MLS record contains missing values.
 
     const groups = new Map();
 
@@ -765,8 +788,6 @@ export default async function handler(req, res) {
       groups.get(signature).push(row);
     }
 
-    // Write matched Willo properties only.
-
     const written = [];
 
     for (const group of groups.values()) {
@@ -776,94 +797,68 @@ export default async function handler(req, res) {
       );
     }
 
-    // Verify database records.
-
-    const verified = await countSaved(keys);
+    const verified =
+      await countSaved(keys);
 
     if (verified !== keys.length) {
 
       throw new Error(
-        `Database verification found ${verified} of ${keys.length} ` +
-        `MLS numbers. Review before retrying.`
+        `Database verification found ${verified} of ${keys.length} MLS numbers. Review before retrying.`
       );
     }
 
-    return encodeResponse(res, 200, {
+    const listingsWithImprovements =
+      mapped.filter(row =>
+        Object.keys(FIELDS).some(k =>
+          row[k] || row[`${k}_year`]
+        )
+      ).length;
+
+    return res.status(200).json({
 
       success: true,
+
+      mode: 'committed',
+
+      neighborhood: 'Coronado',
 
       zip: ZIP,
 
       page,
 
-      mode: 'committed',
-
       matched: keys.length,
 
       review,
 
-      fetched:
-        fetched.results.length,
+      fetched: fetched.results.length,
 
-      upserted:
-        written.length,
+      upserted: written.length,
 
       verified,
 
-      sparkReportedTotal:
-        fetched.total,
+      sparkReportedTotal: fetched.total,
 
-      dimensionCoverage: {
+      dimensionCoverage,
 
-        livingSqft:
-          mapped.filter(
-            r => r.living_area_sqft != null
-          ).length,
-
-        lotSqft:
-          mapped.filter(
-            r => r.lot_sqft != null
-          ).length,
-
-        bedrooms:
-          mapped.filter(
-            r => r.bedrooms != null
-          ).length,
-
-        bathrooms:
-          mapped.filter(
-            r => r.bathrooms_total != null
-          ).length
-      },
-
-      listingsWithImprovements:
-        mapped.filter(row =>
-          Object.keys(FIELDS).some(
-            k => row[k] || row[`${k}_year`]
-          )
-        ).length,
+      listingsWithImprovements,
 
       note:
-        'Batch stored in Supabase; rerunning this page ' +
-        'updates matching MLS numbers.'
+        'Coronado history stored in Supabase. Existing Willo records are unchanged.'
     });
 
   } catch (err) {
 
     console.error(
-      'ARMLS sold import failed:',
-      err
+      'Coronado historical import failed:',
+      err?.message
     );
 
-    return encodeResponse(
-      res,
-      err.status || 500,
-      {
-        success: false,
+    return res.status(err.status || 500).json({
 
-        error:
-          err.message || 'Import failed.'
-      }
-    );
+      success: false,
+
+      error:
+        err?.message || 'Coronado import failed.'
+    });
   }
 }
