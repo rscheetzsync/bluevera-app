@@ -1,34 +1,28 @@
+
 // api/admin-crm-agents.js
-// BlueVera CRM Agents API
-// Native fetch only - no @supabase/supabase-js dependency.
+// BlueVera CRM: private manual contacts and shared registration tracking.
 
-function send(res, status, body) {
-  return res.status(status).json(body);
-}
+const REGISTRATION_SOURCE = "BlueVera Registration";
+const ADMIN_ROLES = new Set(["admin", "super_admin"]);
 
-function clean(value) {
-  return String(value ?? "").trim();
-}
-
-function bearerToken(req) {
-  const header = String(req.headers.authorization || "");
-
-  return /^Bearer\s+/i.test(header)
-    ? header.replace(/^Bearer\s+/i, "").trim()
-    : "";
-}
+const clean = value => String(value ?? "").trim();
+const normalizeEmail = value => clean(value).toLowerCase();
+const send = (res, status, body) => res.status(status).json(body);
 
 async function readJson(response) {
-  const text = await response.text();
+  return response.json().catch(() => null);
+}
 
-  if (!text) return null;
+function isShared(agent) {
+  return agent?.source === REGISTRATION_SOURCE;
+}
 
-  try {
-    return JSON.parse(text);
-  } catch {
-    return {
-      raw: text
-    };
+function restrictVisibility(params, admin, canSeeAll) {
+  if (!canSeeAll) {
+    params.set(
+      "or",
+      `(assigned_user_id.eq.${admin.id},source.eq."${REGISTRATION_SOURCE}")`
+    );
   }
 }
 
@@ -36,38 +30,29 @@ module.exports = async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
 
   try {
-    // =====================================================
-    // ENVIRONMENT VARIABLES
-    // =====================================================
-
-    const supabaseUrl =
+    const url = (
       process.env.SUPABASE_URL ||
-      process.env.NEXT_PUBLIC_SUPABASE_URL;
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      ""
+    ).replace(/\/$/, "");
 
-    const serviceRoleKey =
+    const key =
       process.env.SUPABASE_SERVICE_ROLE_KEY ||
       process.env.SUPABASE_SERVICE_KEY ||
       process.env.SUPABASE_SECRET_KEY;
 
-    if (!supabaseUrl) {
+    if (!url || !key) {
       return send(res, 500, {
         ok: false,
-        error: "SUPABASE_URL is missing."
+        error: "Supabase configuration is missing."
       });
     }
 
-    if (!serviceRoleKey) {
-      return send(res, 500, {
-        ok: false,
-        error: "Supabase service key is missing."
-      });
-    }
+    // VERIFY AUTHENTICATED USER
 
-    // =====================================================
-    // VERIFY ADMIN SESSION
-    // =====================================================
-
-    const token = bearerToken(req);
+    const token = /^Bearer\s+(.+)$/i.exec(
+      String(req.headers?.authorization || "")
+    )?.[1]?.trim();
 
     if (!token) {
       return send(res, 401, {
@@ -77,574 +62,470 @@ module.exports = async function handler(req, res) {
     }
 
     const authResponse = await fetch(
-      `${supabaseUrl}/auth/v1/user`,
+      url + "/auth/v1/user",
       {
-        method: "GET",
         headers: {
-          apikey: serviceRoleKey,
-          Authorization: `Bearer ${token}`
+          apikey: key,
+          Authorization: "Bearer " + token
         }
       }
     );
 
     const authUser = await readJson(authResponse);
+    const email = normalizeEmail(authUser?.email);
 
-    if (!authResponse.ok || !authUser?.id) {
-      console.error(
-        "CRM auth failed:",
-        authUser
-      );
-
+    if (!authResponse.ok || !authUser?.id || !email) {
       return send(res, 401, {
         ok: false,
         error: "Invalid or expired admin session."
       });
     }
 
-    const email =
-      clean(authUser.email).toLowerCase();
+    const headers = {
+      apikey: key,
+      Authorization: "Bearer " + key,
+      Accept: "application/json"
+    };
 
-    if (!email) {
-      return send(res, 401, {
-        ok: false,
-        error: "Authenticated user email is missing."
-      });
-    }
-
-    // =====================================================
-    // VERIFY ADMIN_USERS RECORD
-    // =====================================================
-
-    const adminParams =
-      new URLSearchParams({
-        email: `eq.${email}`,
-        select:
-          "id,email,role,is_active,display_name,default_page",
-        limit: "1"
-      });
-
-    const adminResponse = await fetch(
-      `${supabaseUrl}/rest/v1/admin_users?${adminParams.toString()}`,
-      {
-        method: "GET",
-        headers: {
-          apikey: serviceRoleKey,
-          Authorization: `Bearer ${serviceRoleKey}`,
-          Accept: "application/json"
+    const db = (table, params, options = {}) =>
+      fetch(
+        url + "/rest/v1/" + table +
+        (params ? "?" + params.toString() : ""),
+        {
+          ...options,
+          headers: {
+            ...headers,
+            ...options.headers
+          }
         }
-      }
+      );
+
+    // VERIFY ADMIN USERS RECORD
+
+    const adminResponse = await db(
+      "admin_users",
+      new URLSearchParams({
+        email: "eq." + email,
+        select: "id,email,role,is_active,display_name,default_page",
+        limit: "1"
+      })
     );
 
-    const adminRows =
-      await readJson(adminResponse);
+    const adminRows = await readJson(adminResponse);
 
     if (!adminResponse.ok) {
-      console.error(
-        "admin_users lookup failed:",
-        adminRows
-      );
-
       return send(res, 500, {
         ok: false,
-        error: "Unable to verify admin account.",
-        details:
-          adminRows?.message ||
-          adminRows?.error ||
-          null
+        error: "Unable to verify admin account."
       });
     }
 
-    const adminUser =
-      Array.isArray(adminRows)
-        ? adminRows[0]
-        : null;
+    const admin = Array.isArray(adminRows)
+      ? adminRows[0]
+      : null;
 
-    if (!adminUser) {
+    if (!admin?.id || admin.is_active !== true) {
       return send(res, 403, {
         ok: false,
-        error: "Admin account not found."
+        error: "Active CRM admin account required."
       });
     }
 
-    if (adminUser.is_active === false) {
-      return send(res, 403, {
-        ok: false,
-        error: "Admin account is disabled."
-      });
-    }
+    const canSeeAll = ADMIN_ROLES.has(
+      clean(admin.role).toLowerCase()
+    );
 
-    // =====================================================
+    // ==========================================
     // GET CRM AGENTS
-    // =====================================================
+    // ==========================================
 
     if (req.method === "GET") {
-      const owner =
-        clean(req.query.owner) || "all";
+      const q = req.query || {};
 
-      const status =
-        clean(req.query.status);
+      const owner = clean(q.owner) || "all";
+      const status = clean(q.status);
+      const search = clean(q.search);
 
-      const search =
-        clean(req.query.search);
-
-      const page =
-        Math.max(
-          parseInt(
-            req.query.page || "1",
-            10
-          ) || 1,
-          1
-        );
-
-      const limit =
-        Math.min(
-          Math.max(
-            parseInt(
-              req.query.limit || "50",
-              10
-            ) || 50,
-            1
-          ),
-          100
-        );
-
-      const offset =
-        (page - 1) * limit;
-
-      const params =
-        new URLSearchParams();
-
-      params.set("select", "*");
-      params.set("is_active", "eq.true");
-
-      params.set(
-        "order",
-        "last_name.asc,first_name.asc"
+      const page = Math.max(
+        parseInt(q.page || "1", 10) || 1,
+        1
       );
 
-      params.set(
-        "limit",
-        String(limit)
+      const limit = Math.min(
+        Math.max(parseInt(q.limit || "50", 10) || 50, 1),
+        100
       );
 
-      params.set(
-        "offset",
-        String(offset)
-      );
+      const params = new URLSearchParams({
+        select: "*",
+        is_active: "eq.true",
+        order: "last_name.asc,first_name.asc,id.asc",
+        limit: String(limit),
+        offset: String((page - 1) * limit)
+      });
 
-      // OWNER FILTER
+      // Enforce private contact visibility.
+
+      restrictVisibility(params, admin, canSeeAll);
+
       if (owner === "mine") {
         params.set(
           "assigned_user_id",
-          `eq.${adminUser.id}`
+          "eq." + admin.id
         );
       }
 
       if (owner === "unassigned") {
-        params.set(
-          "assigned_user_id",
-          "is.null"
-        );
+        params.set("assigned_user_id", "is.null");
       }
 
-      // STATUS FILTER
-      if (
-        status &&
-        status !== "all"
-      ) {
-        params.set(
-          "status",
-          `eq.${status}`
-        );
+      if (status && status !== "all") {
+        params.set("status", "eq." + status);
       }
 
-      // SEARCH
       if (search) {
-        const safeSearch =
-          search
-            .replace(/,/g, " ")
-            .replace(/\(/g, "")
-            .replace(/\)/g, "")
-            .trim();
+        const safe = search
+          .replace(/[,()"\\]/g, " ")
+          .trim();
 
-        const pattern =
-          `*${safeSearch}*`;
+        if (safe) {
+          const fields = [
+            "first_name",
+            "last_name",
+            "email",
+            "phone",
+            "brokerage",
+            "source",
+            "notes"
+          ];
 
-        params.set(
-          "or",
-          [
-            `first_name.ilike.${pattern}`,
-            `last_name.ilike.${pattern}`,
-            `email.ilike.${pattern}`,
-            `phone.ilike.${pattern}`,
-            `brokerage.ilike.${pattern}`,
-            `source.ilike.${pattern}`,
-            `notes.ilike.${pattern}`
-          ].join(",")
-        );
-      }
-
-      const agentsResponse =
-        await fetch(
-          `${supabaseUrl}/rest/v1/crm_agents?${params.toString()}`,
-          {
-            method: "GET",
-            headers: {
-              apikey: serviceRoleKey,
-              Authorization:
-                `Bearer ${serviceRoleKey}`,
-              Prefer:
-                "count=exact",
-              Accept:
-                "application/json"
-            }
-          }
-        );
-
-      const agents =
-        await readJson(
-          agentsResponse
-        );
-
-      if (!agentsResponse.ok) {
-        console.error(
-          "crm_agents load failed:",
-          agents
-        );
-
-        return send(res, 500, {
-          ok: false,
-          error:
-            "Unable to load CRM agents.",
-          details:
-            agents?.message ||
-            agents?.error ||
-            null
-        });
-      }
-
-      let total =
-        Array.isArray(agents)
-          ? agents.length
-          : 0;
-
-      const contentRange =
-        agentsResponse.headers.get(
-          "content-range"
-        );
-
-      if (contentRange) {
-        const match =
-          contentRange.match(
-            /\/(\d+|\*)$/
+          params.set(
+            "and",
+            "(or(" +
+              fields.map(
+                field => field + ".ilike.*" + safe + "*"
+              ).join(",") +
+            "))"
           );
-
-        if (
-          match &&
-          match[1] !== "*"
-        ) {
-          total =
-            parseInt(
-              match[1],
-              10
-            ) || total;
         }
       }
 
-      const formattedAgents =
-        (Array.isArray(agents)
-          ? agents
-          : []
-        ).map(agent => ({
-          ...agent,
+      const response = await db(
+        "crm_agents",
+        params,
+        {
+          headers: {
+            Prefer: "count=exact"
+          }
+        }
+      );
 
-          full_name:
-            [
-              agent.first_name,
-              agent.last_name
-            ]
-              .filter(Boolean)
-              .join(" ")
-              .trim()
-        }));
+      const rows = await readJson(response);
+
+      if (!response.ok || !Array.isArray(rows)) {
+        return send(res, 500, {
+          ok: false,
+          error: "Unable to load CRM agents."
+        });
+      }
+
+      const range =
+        response.headers.get("content-range") || "";
+
+      const count = /\/(\d+)$/.exec(range);
+
+      const total = count
+        ? Number(count[1])
+        : rows.length;
+
+      const agents = rows.map(agent => ({
+        ...agent,
+        full_name: [
+          agent.first_name,
+          agent.last_name
+        ].filter(Boolean).join(" ").trim()
+      }));
 
       return send(res, 200, {
         ok: true,
 
         admin: {
-          id:
-            adminUser.id,
-
-          email:
-            adminUser.email,
-
-          display_name:
-            adminUser.display_name ||
-            null,
-
-          role:
-            adminUser.role
+          id: admin.id,
+          email: admin.email,
+          display_name: admin.display_name || null,
+          role: admin.role
         },
 
-        agents:
-          formattedAgents,
+        agents,
 
         pagination: {
           page,
           limit,
           total,
-
-          totalPages:
-            total > 0
-              ? Math.ceil(
-                  total / limit
-                )
-              : 0
+          totalPages: Math.ceil(total / limit)
         }
       });
     }
 
-    // =====================================================
+    // ==========================================
     // ADD CRM AGENT
-    // =====================================================
+    // ==========================================
 
     if (req.method === "POST") {
-      const body =
-        req.body || {};
 
-      const firstName =
-        clean(
-          body.first_name
-        );
+      const body = req.body || {};
 
-      const lastName =
-        clean(
-          body.last_name
-        );
+      const firstName = clean(body.first_name);
+      const lastName = clean(body.last_name);
+      const contactEmail = normalizeEmail(body.email);
+      const phone = clean(body.phone);
+      const source = clean(body.source) || null;
 
-      const contactEmail =
-        clean(
-          body.email
-        ).toLowerCase();
+      const shared = source === REGISTRATION_SOURCE;
 
-      const phone =
-        clean(
-          body.phone
-        );
-
-      if (
-        !firstName &&
-        !lastName
-      ) {
+      if (!firstName && !lastName) {
         return send(res, 400, {
           ok: false,
-          error:
-            "Agent name is required."
+          error: "Agent name is required."
         });
       }
 
-      if (
-        !contactEmail &&
-        !phone
-      ) {
+      if (!contactEmail && !phone) {
         return send(res, 400, {
           ok: false,
-          error:
-            "Email or phone is required."
+          error: "Email or phone is required."
         });
       }
 
-      // DUPLICATE EMAIL CHECK
-      if (contactEmail) {
-        const duplicateParams =
-          new URLSearchParams({
-            email:
-              `eq.${contactEmail}`,
+      // Verify registered agents before allowing
+      // them into the shared registration list.
 
-            select:
-              "id,first_name,last_name,email",
-
-            limit:
-              "1"
+      if (shared) {
+        if (!contactEmail) {
+          return send(res, 400, {
+            ok: false,
+            error: "A registration email is required."
           });
+        }
 
-        const duplicateResponse =
-          await fetch(
-            `${supabaseUrl}/rest/v1/crm_agents?${duplicateParams.toString()}`,
-            {
-              headers: {
-                apikey:
-                  serviceRoleKey,
+        const literal = contactEmail.replace(
+          /[\\%_*]/g,
+          ch => "\\" + ch
+        );
 
-                Authorization:
-                  `Bearer ${serviceRoleKey}`
-              }
-            }
-          );
+        const registrationResponse = await db(
+          "agents",
+          new URLSearchParams({
+            select: "id,email",
+            email: "ilike." + literal,
+            limit: "20"
+          })
+        );
 
-        const duplicateRows =
-          await readJson(
-            duplicateResponse
-          );
+        const registrations = await readJson(
+          registrationResponse
+        );
 
         if (
-          duplicateResponse.ok &&
-          Array.isArray(
-            duplicateRows
-          ) &&
-          duplicateRows.length
+          !registrationResponse.ok ||
+          !Array.isArray(registrations)
         ) {
-          return send(res, 409, {
+          return send(res, 500, {
             ok: false,
-            error:
-              "This email already exists in CRM.",
+            error: "Unable to verify BlueVera registration."
+          });
+        }
 
-            agent:
-              duplicateRows[0]
+        if (
+          !registrations.some(
+            row => normalizeEmail(row.email) === contactEmail
+          )
+        ) {
+          return send(res, 400, {
+            ok: false,
+            error: "No matching BlueVera registration found."
           });
         }
       }
 
+      // CHECK FOR DUPLICATE CONTACTS
+
+      if (contactEmail) {
+
+        const duplicateParams = new URLSearchParams({
+          email: "eq." + contactEmail,
+          select: "id",
+          limit: "1"
+        });
+
+        if (shared) {
+          duplicateParams.set(
+            "source",
+            "eq." + REGISTRATION_SOURCE
+          );
+        } else {
+          duplicateParams.set(
+            "assigned_user_id",
+            "eq." + admin.id
+          );
+
+          duplicateParams.set(
+            "or",
+            `(source.is.null,source.neq."${REGISTRATION_SOURCE}")`
+          );
+        }
+
+        const duplicateResponse = await db(
+          "crm_agents",
+          duplicateParams
+        );
+
+        const duplicates = await readJson(
+          duplicateResponse
+        );
+
+        if (
+          !duplicateResponse.ok ||
+          !Array.isArray(duplicates)
+        ) {
+          return send(res, 500, {
+            ok: false,
+            error: "Unable to check for duplicate contacts."
+          });
+        }
+
+        if (duplicates.length) {
+          return send(res, 409, {
+            ok: false,
+            error: "This email already exists in this contact list."
+          });
+        }
+      }
+
+      // AUTOMATICALLY ASSIGN MANUAL CONTACTS
+      // TO THE LOGGED-IN USER.
+
       const newAgent = {
-        first_name:
-          firstName || null,
+        first_name: firstName || null,
+        last_name: lastName || null,
+        email: contactEmail || null,
+        phone: phone || null,
+        brokerage: clean(body.brokerage) || null,
+        license_number: clean(body.license_number) || null,
+        brokerage_id: clean(body.brokerage_id) || null,
+        status: clean(body.status) || "new_contact",
+        source,
 
-        last_name:
-          lastName || null,
+        assigned_user_id: shared
+          ? null
+          : admin.id,
 
-        email:
-          contactEmail || null,
-
-        phone:
-          phone || null,
-
-        brokerage:
-          clean(
-            body.brokerage
-          ) || null,
-
-        license_number:
-          clean(
-            body.license_number
-          ) || null,
-
-        brokerage_id:
-          clean(
-            body.brokerage_id
-          ) || null,
-
-        status:
-          clean(
-            body.status
-          ) ||
-          "new_contact",
-
-        source:
-          clean(
-            body.source
-          ) || null,
-
-        assigned_user_id:
-          body.assign_to_me === true
-            ? adminUser.id
-            : (
-                clean(
-                  body.assigned_user_id
-                ) || null
-              ),
-
-        signed_up:
-          body.signed_up === true,
-
-        notes:
-          clean(
-            body.notes
-          ) || null,
-
-        is_active:
-          true,
-
-        updated_at:
-          new Date()
-            .toISOString()
+        signed_up: shared || body.signed_up === true,
+        notes: clean(body.notes) || null,
+        is_active: true,
+        updated_at: new Date().toISOString()
       };
 
-      const insertResponse =
-        await fetch(
-          `${supabaseUrl}/rest/v1/crm_agents`,
-          {
-            method: "POST",
+      const response = await db(
+        "crm_agents",
+        null,
+        {
+          method: "POST",
 
-            headers: {
-              apikey:
-                serviceRoleKey,
+          headers: {
+            "Content-Type": "application/json",
+            Prefer: "return=representation"
+          },
 
-              Authorization:
-                `Bearer ${serviceRoleKey}`,
+          body: JSON.stringify(newAgent)
+        }
+      );
 
-              "Content-Type":
-                "application/json",
+      const inserted = await readJson(response);
 
-              Prefer:
-                "return=representation"
-            },
+      if (!response.ok) {
 
-            body:
-              JSON.stringify(
-                newAgent
-              )
-          }
-        );
-
-      const inserted =
-        await readJson(
-          insertResponse
-        );
-
-      if (!insertResponse.ok) {
-        console.error(
-          "CRM agent insert failed:",
-          inserted
-        );
+        if (
+          response.status === 409 ||
+          inserted?.code === "23505"
+        ) {
+          return send(res, 409, {
+            ok: false,
+            error: "This contact could not be added because of an existing duplicate."
+          });
+        }
 
         return send(res, 500, {
           ok: false,
-          error:
-            "Unable to add CRM agent.",
-          details:
-            inserted?.message ||
-            null
+          error: "Unable to add CRM agent."
         });
       }
 
       return send(res, 201, {
         ok: true,
-
-        agent:
-          Array.isArray(inserted)
-            ? inserted[0]
-            : inserted
+        agent: Array.isArray(inserted)
+          ? inserted[0]
+          : inserted
       });
     }
 
-    // =====================================================
+    // ==========================================
     // UPDATE CRM AGENT
-    // =====================================================
+    // ==========================================
 
     if (req.method === "PATCH") {
-      const body =
-        req.body || {};
 
-      const id =
-        clean(body.id);
+      const body = req.body || {};
+      const id = clean(body.id);
 
       if (!id) {
         return send(res, 400, {
           ok: false,
-          error:
-            "CRM agent id is required."
+          error: "CRM agent id is required."
         });
       }
+
+      // Verify ownership before allowing edits.
+
+      const lookupParams = new URLSearchParams({
+        id: "eq." + id,
+        select: "id,source,assigned_user_id",
+        limit: "1"
+      });
+
+      restrictVisibility(
+        lookupParams,
+        admin,
+        canSeeAll
+      );
+
+      const lookupResponse = await db(
+        "crm_agents",
+        lookupParams
+      );
+
+      const contacts = await readJson(lookupResponse);
+
+      if (
+        !lookupResponse.ok ||
+        !Array.isArray(contacts)
+      ) {
+        return send(res, 500, {
+          ok: false,
+          error: "Unable to verify CRM contact access."
+        });
+      }
+
+      const existing = contacts[0];
+
+      if (!existing) {
+        return send(res, 404, {
+          ok: false,
+          error: "CRM agent not found."
+        });
+      }
+
+      const shared = isShared(existing);
 
       const allowedFields = [
         "first_name",
@@ -667,119 +548,188 @@ module.exports = async function handler(req, res) {
 
       const updates = {};
 
-      for (
-        const field of allowedFields
-      ) {
+      for (const field of allowedFields) {
         if (
-          Object.prototype
-            .hasOwnProperty.call(
-              body,
-              field
-            )
+          Object.prototype.hasOwnProperty.call(
+            body,
+            field
+          )
         ) {
-          updates[field] =
-            body[field];
+          updates[field] = body[field];
+        }
+      }
+
+      // Prevent contacts from being moved
+      // between private and shared categories.
+
+      if (
+        Object.prototype.hasOwnProperty.call(
+          updates,
+          "source"
+        )
+      ) {
+        const nextSource = clean(updates.source) || null;
+
+        if (
+          (nextSource === REGISTRATION_SOURCE) !== shared
+        ) {
+          return send(res, 403, {
+            ok: false,
+            error: "The contact's registration category cannot be changed."
+          });
+        }
+
+        updates.source = nextSource;
+      }
+
+      if (shared) {
+        delete updates.email;
+        delete updates.bluevera_agent_id;
+      }
+
+      // Prevent unauthorized ownership transfers.
+
+      if (!canSeeAll) {
+
+        if (
+          Object.prototype.hasOwnProperty.call(
+            updates,
+            "assigned_user_id"
+          ) &&
+          updates.assigned_user_id !== admin.id
+        ) {
+          return send(res, 403, {
+            ok: false,
+            error: "You cannot transfer contact ownership."
+          });
+        }
+
+        if (!shared) {
+          delete updates.assigned_user_id;
         }
       }
 
       if (
-        body.assign_to_me === true
+        body.assign_to_me === true &&
+        (shared || canSeeAll)
       ) {
-        updates.assigned_user_id =
-          adminUser.id;
+        updates.assigned_user_id = admin.id;
       }
 
-      updates.updated_at =
-        new Date()
-          .toISOString();
-
-      const updateResponse =
-        await fetch(
-          `${supabaseUrl}/rest/v1/crm_agents?id=eq.${encodeURIComponent(id)}`,
-          {
-            method:
-              "PATCH",
-
-            headers: {
-              apikey:
-                serviceRoleKey,
-
-              Authorization:
-                `Bearer ${serviceRoleKey}`,
-
-              "Content-Type":
-                "application/json",
-
-              Prefer:
-                "return=representation"
-            },
-
-            body:
-              JSON.stringify(
-                updates
-              )
-          }
+      const changingAssignment =
+        Object.prototype.hasOwnProperty.call(
+          updates,
+          "assigned_user_id"
         );
 
-      const updated =
-        await readJson(
-          updateResponse
-        );
+      // Prevent one employee from taking another
+      // employee's assigned registration.
 
-      if (!updateResponse.ok) {
-        console.error(
-          "CRM update failed:",
-          updated
-        );
-
-        return send(res, 500, {
+      if (
+        shared &&
+        !canSeeAll &&
+        changingAssignment &&
+        existing.assigned_user_id &&
+        existing.assigned_user_id !== admin.id
+      ) {
+        return send(res, 409, {
           ok: false,
-          error:
-            "Unable to update CRM agent.",
-          details:
-            updated?.message ||
-            null
+          error: "This registered contact is already assigned to another CRM user."
         });
       }
 
-      if (
-        !Array.isArray(
-          updated
-        ) ||
-        !updated.length
-      ) {
+      updates.updated_at = new Date().toISOString();
+
+      const updateParams = new URLSearchParams({
+        id: "eq." + id
+      });
+
+      if (shared) {
+
+        updateParams.set(
+          "source",
+          "eq." + REGISTRATION_SOURCE
+        );
+
+        if (!canSeeAll && changingAssignment) {
+
+          updateParams.set(
+            "assigned_user_id",
+            existing.assigned_user_id
+              ? "eq." + admin.id
+              : "is.null"
+          );
+        }
+
+      } else {
+
+        if (!canSeeAll) {
+          updateParams.set(
+            "assigned_user_id",
+            "eq." + admin.id
+          );
+        }
+
+        updateParams.set(
+          "or",
+          `(source.is.null,source.neq."${REGISTRATION_SOURCE}")`
+        );
+      }
+
+      const response = await db(
+        "crm_agents",
+        updateParams,
+        {
+          method: "PATCH",
+
+          headers: {
+            "Content-Type": "application/json",
+            Prefer: "return=representation"
+          },
+
+          body: JSON.stringify(updates)
+        }
+      );
+
+      const updated = await readJson(response);
+
+      if (!response.ok) {
+        return send(res, 500, {
+          ok: false,
+          error: "Unable to update CRM agent."
+        });
+      }
+
+      if (!Array.isArray(updated) || !updated.length) {
         return send(res, 404, {
           ok: false,
-          error:
-            "CRM agent not found."
+          error: "CRM agent not found or ownership changed."
         });
       }
 
       return send(res, 200, {
         ok: true,
-        agent:
-          updated[0]
+        agent: updated[0]
       });
     }
 
+    res.setHeader("Allow", "GET, POST, PATCH");
+
     return send(res, 405, {
       ok: false,
-      error:
-        "Method not allowed."
+      error: "Method not allowed."
     });
 
   } catch (error) {
+
     console.error(
-      "admin-crm-agents fatal:",
-      error
+      "admin-crm-agents request failed:",
+      error?.name || "Error"
     );
 
     return send(res, 500, {
       ok: false,
-
-      error:
-        error?.message ||
-        "Unexpected CRM API error."
+      error: "Unexpected CRM API error."
     });
   }
 };
