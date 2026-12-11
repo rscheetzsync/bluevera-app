@@ -1,9 +1,10 @@
 
 // api/admin-crm-agents.js
-// BlueVera CRM: private manual outreach contacts and shared registration tracking.
+// BlueVera CRM: private manual contacts and shared registrations.
 
 const REGISTRATION_SOURCE = "BlueVera Registration";
 const ADMIN_ROLES = new Set(["admin", "super_admin"]);
+
 const clean = value => String(value ?? "").trim();
 const normalizeEmail = value => clean(value).toLowerCase();
 const send = (res, status, body) => res.status(status).json(body);
@@ -18,18 +19,23 @@ function isShared(agent) {
 
 function restrictVisibility(params, admin, canSeeAll) {
   if (!canSeeAll) {
-    params.set("or",
-      `(assigned_user_id.eq.${admin.id},source.eq."${REGISTRATION_SOURCE}")`);
+    params.set(
+      "or",
+      `(assigned_user_id.eq.${admin.id},source.eq."${REGISTRATION_SOURCE}")`
+    );
   }
 }
 
 module.exports = async function handler(req, res) {
+
   res.setHeader("Cache-Control", "no-store");
 
   try {
+
     const url = (
       process.env.SUPABASE_URL ||
-      process.env.NEXT_PUBLIC_SUPABASE_URL || ""
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      ""
     ).replace(/\/$/, "");
 
     const key =
@@ -44,6 +50,8 @@ module.exports = async function handler(req, res) {
       });
     }
 
+    // VERIFY AUTHENTICATED USER
+
     const token = /^Bearer\s+(.+)$/i.exec(
       String(req.headers?.authorization || "")
     )?.[1]?.trim();
@@ -55,14 +63,15 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    // VERIFY AUTHENTICATED USER
-
-    const authResponse = await fetch(url + "/auth/v1/user", {
-      headers: {
-        apikey: key,
-        Authorization: "Bearer " + token
+    const authResponse = await fetch(
+      url + "/auth/v1/user",
+      {
+        headers: {
+          apikey: key,
+          Authorization: "Bearer " + token
+        }
       }
-    });
+    );
 
     const authUser = await readJson(authResponse);
     const email = normalizeEmail(authUser?.email);
@@ -80,17 +89,18 @@ module.exports = async function handler(req, res) {
       Accept: "application/json"
     };
 
-    const db = (table, params, options = {}) => fetch(
-      url + "/rest/v1/" + table +
-      (params ? "?" + params.toString() : ""),
-      {
-        ...options,
-        headers: {
-          ...headers,
-          ...options.headers
+    const db = (table, params, options = {}) =>
+      fetch(
+        url + "/rest/v1/" + table +
+        (params ? "?" + params.toString() : ""),
+        {
+          ...options,
+          headers: {
+            ...headers,
+            ...options.headers
+          }
         }
-      }
-    );
+      );
 
     // VERIFY ADMIN ACCOUNT
 
@@ -123,9 +133,22 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    const canSeeAll = ADMIN_ROLES.has(
-      clean(admin.role).toLowerCase()
-    );
+    // CRM-ONLY STAFF PERMISSIONS
+    // Chris and Shane may have role=admin,
+    // but their default page restricts CRM visibility.
+
+    const defaultPage = clean(admin.default_page)
+      .toLowerCase()
+      .split(/[?#]/, 1)[0]
+      .replace(/\/+$/, "");
+
+    const crmOnly =
+      /(^|\/)admin-crm\.html$/.test(defaultPage);
+
+    const canSeeAll =
+      ADMIN_ROLES.has(
+        clean(admin.role).toLowerCase()
+      ) && !crmOnly;
 
     // ==========================================
     // GET CRM AGENTS
@@ -134,6 +157,7 @@ module.exports = async function handler(req, res) {
     if (req.method === "GET") {
 
       const q = req.query || {};
+
       const owner = clean(q.owner) || "all";
       const status = clean(q.status);
       const search = clean(q.search);
@@ -144,7 +168,10 @@ module.exports = async function handler(req, res) {
       );
 
       const limit = Math.min(
-        Math.max(parseInt(q.limit || "50", 10) || 50, 1),
+        Math.max(
+          parseInt(q.limit || "50", 10) || 50,
+          1
+        ),
         100
       );
 
@@ -159,7 +186,10 @@ module.exports = async function handler(req, res) {
       restrictVisibility(params, admin, canSeeAll);
 
       if (owner === "mine") {
-        params.set("assigned_user_id", "eq." + admin.id);
+        params.set(
+          "assigned_user_id",
+          "eq." + admin.id
+        );
       }
 
       if (owner === "unassigned") {
@@ -171,9 +201,13 @@ module.exports = async function handler(req, res) {
       }
 
       if (search) {
-        const safe = search.replace(/[,()"\\]/g, " ").trim();
+
+        const safe = search
+          .replace(/[,()"\\]/g, " ")
+          .trim();
 
         if (safe) {
+
           const fields = [
             "first_name",
             "last_name",
@@ -186,9 +220,11 @@ module.exports = async function handler(req, res) {
 
           params.set(
             "and",
-            "(or(" + fields.map(field =>
-              field + ".ilike.*" + safe + "*"
-            ).join(",") + "))"
+            "(or(" +
+              fields.map(
+                field => field + ".ilike.*" + safe + "*"
+              ).join(",") +
+            "))"
           );
         }
       }
@@ -216,10 +252,14 @@ module.exports = async function handler(req, res) {
         response.headers.get("content-range") || "";
 
       const count = /\/(\d+)$/.exec(range);
-      const total = count ? Number(count[1]) : rows.length;
+
+      const total = count
+        ? Number(count[1])
+        : rows.length;
 
       const agents = rows.map(agent => ({
         ...agent,
+
         full_name: [
           agent.first_name,
           agent.last_name
@@ -227,14 +267,18 @@ module.exports = async function handler(req, res) {
       }));
 
       return send(res, 200, {
+
         ok: true,
+
         admin: {
           id: admin.id,
           email: admin.email,
           display_name: admin.display_name || null,
           role: admin.role
         },
+
         agents,
+
         pagination: {
           page,
           limit,
@@ -257,6 +301,7 @@ module.exports = async function handler(req, res) {
       const contactEmail = normalizeEmail(body.email);
       const phone = clean(body.phone);
       const source = clean(body.source) || null;
+
       const shared = source === REGISTRATION_SOURCE;
 
       if (!firstName && !lastName) {
@@ -312,9 +357,11 @@ module.exports = async function handler(req, res) {
           });
         }
 
-        if (!registrations.some(
-          row => normalizeEmail(row.email) === contactEmail
-        )) {
+        if (
+          !registrations.some(
+            row => normalizeEmail(row.email) === contactEmail
+          )
+        ) {
           return send(res, 400, {
             ok: false,
             error: "No matching BlueVera registration found."
@@ -322,7 +369,7 @@ module.exports = async function handler(req, res) {
         }
       }
 
-      // CHECK DUPLICATES
+      // CHECK FOR DUPLICATES
 
       if (contactEmail) {
 
@@ -333,11 +380,14 @@ module.exports = async function handler(req, res) {
         });
 
         if (shared) {
+
           duplicateParams.set(
             "source",
             "eq." + REGISTRATION_SOURCE
           );
+
         } else {
+
           duplicateParams.set(
             "assigned_user_id",
             "eq." + admin.id
@@ -376,10 +426,11 @@ module.exports = async function handler(req, res) {
         }
       }
 
-      // AUTOMATICALLY ASSIGN MANUAL CONTACTS
+      // AUTO-ASSIGN MANUAL CONTACTS
       // TO THE LOGGED-IN USER
 
       const newAgent = {
+
         first_name: firstName || null,
         last_name: lastName || null,
         email: contactEmail || null,
@@ -388,11 +439,19 @@ module.exports = async function handler(req, res) {
         license_number: clean(body.license_number) || null,
         brokerage_id: clean(body.brokerage_id) || null,
         status: clean(body.status) || "new_contact",
+
         source,
-        assigned_user_id: shared ? null : admin.id,
+
+        assigned_user_id: shared
+          ? null
+          : admin.id,
+
         signed_up: shared || body.signed_up === true,
+
         notes: clean(body.notes) || null,
+
         is_active: true,
+
         updated_at: new Date().toISOString()
       };
 
@@ -401,10 +460,12 @@ module.exports = async function handler(req, res) {
         null,
         {
           method: "POST",
+
           headers: {
             "Content-Type": "application/json",
             Prefer: "return=representation"
           },
+
           body: JSON.stringify(newAgent)
         }
       );
@@ -515,7 +576,13 @@ module.exports = async function handler(req, res) {
       const updates = {};
 
       for (const field of allowedFields) {
-        if (Object.prototype.hasOwnProperty.call(body, field)) {
+
+        if (
+          Object.prototype.hasOwnProperty.call(
+            body,
+            field
+          )
+        ) {
           updates[field] = body[field];
         }
       }
@@ -523,11 +590,17 @@ module.exports = async function handler(req, res) {
       // PROTECT PRIVATE AND SHARED CATEGORIES
 
       if (
-        Object.prototype.hasOwnProperty.call(updates, "source")
+        Object.prototype.hasOwnProperty.call(
+          updates,
+          "source"
+        )
       ) {
+
         const nextSource = clean(updates.source) || null;
 
-        if ((nextSource === REGISTRATION_SOURCE) !== shared) {
+        if (
+          (nextSource === REGISTRATION_SOURCE) !== shared
+        ) {
           return send(res, 403, {
             ok: false,
             error: "The contact's registration category cannot be changed."
@@ -538,6 +611,7 @@ module.exports = async function handler(req, res) {
       }
 
       if (shared) {
+
         delete updates.email;
         delete updates.bluevera_agent_id;
       }
@@ -604,6 +678,7 @@ module.exports = async function handler(req, res) {
         );
 
         if (!canSeeAll && changingAssignment) {
+
           updateParams.set(
             "assigned_user_id",
             existing.assigned_user_id
@@ -615,6 +690,7 @@ module.exports = async function handler(req, res) {
       } else {
 
         if (!canSeeAll) {
+
           updateParams.set(
             "assigned_user_id",
             "eq." + admin.id
@@ -632,10 +708,12 @@ module.exports = async function handler(req, res) {
         updateParams,
         {
           method: "PATCH",
+
           headers: {
             "Content-Type": "application/json",
             Prefer: "return=representation"
           },
+
           body: JSON.stringify(updates)
         }
       );
