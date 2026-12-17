@@ -1,6 +1,7 @@
 
- // Deploy as api/armls-sold-import-fountain-hills.js
-// Controlled Fountain Hills import: 100 candidates/page.
+// Deploy as api/armls-sold-import-fountain-hills.js
+// Controlled Fountain Hills import: fixed date window, 100 candidates/page.
+// Each request fetches exactly one Spark page and upserts it into Supabase.
 // Requires signed-in BlueVera administrator bearer token.
 // No raw MLS payloads, listing remarks or agent fields are persisted.
 
@@ -8,8 +9,8 @@ const SB = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
 const KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const SPARK = process.env.SPARK_ACCESS_TOKEN;
 const ZIP = '85268';
-const FROM = '2011-01-01';
-const TO = '2026-12-16';
+const FROM = '2021-10-15';
+const TO = '2026-10-15';
 
 const FIELDS = {
   flooring: ['Floor Yr Updated', 'Floor Partial/Full'],
@@ -156,12 +157,8 @@ function fountainHillsMatch(record) {
   const f = record.StandardFields || record;
   const city = String(f.City || '').trim().toLowerCase();
   const type = String(f.PropertyType || '').trim().toLowerCase();
-
   if (!city || !type) return 'review';
-
-  return city === 'fountain hills' && type === 'residential'
-    ? 'match'
-    : 'outside';
+  return city === 'fountain hills' && type === 'residential' ? 'match' : 'outside';
 }
 
 function mapRecord(record) {
@@ -195,48 +192,30 @@ function mapRecord(record) {
     property_type: textOrNull(f.PropertyType),
     year_built: year(f.YearBuilt),
     living_area_sqft: firstNumber([
-      f.LivingArea,
-      f.LivingAreaSqFt,
-      f.LivingAreaSquareFeet,
-      deepFind(custom, 'Approx SQFT'),
-      deepFind(custom, 'Approx SqFt'),
-      deepFind(custom, 'Living SqFt'),
-      deepFind(custom, 'Living Area'),
+      f.LivingArea, f.LivingAreaSqFt, f.LivingAreaSquareFeet,
+      deepFind(custom, 'Approx SQFT'), deepFind(custom, 'Approx SqFt'),
+      deepFind(custom, 'Living SqFt'), deepFind(custom, 'Living Area'),
       f.BuildingAreaTotal
     ], n => n > 0 && n < 1000000),
-
     lot_sqft: firstNumber([
-      f.LotSizeSquareFeet,
-      deepFind(custom, 'Approx Lot SqFt'),
-      /^(square feet|sq\.?\s*ft\.?|sqft)$/i.test(
-        String(f.LotSizeUnits || '').trim()
-      )
+      f.LotSizeSquareFeet, deepFind(custom, 'Approx Lot SqFt'),
+      /^(square feet|sq\.?\s*ft\.?|sqft)$/i.test(String(f.LotSizeUnits || '').trim())
         ? f.LotSizeArea : null
     ], n => n > 0),
-
     bedrooms: firstNumber([
-      f.BedsTotal,
-      f.BedroomsTotal,
-      deepFind(custom, '# Bedrooms')
+      f.BedsTotal, f.BedroomsTotal, deepFind(custom, '# Bedrooms')
     ], n => Number.isInteger(n) && n >= 0),
-
     bathrooms_total: firstNumber([
-      f.BathsTotal,
-      f.BathroomsTotalInteger,
-      deepFind(custom, 'Total Bathrooms')
+      f.BathsTotal, f.BathroomsTotalInteger, deepFind(custom, 'Total Bathrooms')
     ], n => n >= 0),
-
     sold_date:
       /^\d{4}-\d{2}-\d{2}/.test(String(f.CloseDate || ''))
         ? String(f.CloseDate).slice(0, 10)
         : null,
-
     sold_price: num(f.ClosePrice),
-
     listing_status: textOrNull(
       f.StandardStatus || f.MlsStatus
     ),
-
     updated_at: new Date().toISOString()
   };
 
@@ -272,7 +251,7 @@ async function sparkPage(page) {
     _page: String(page),
     _expand: 'CustomFields',
     _pagination: '1',
-    _orderby: 'ListingId'
+    _orderby: 'CloseDate Desc,ListingId'
   });
 
   const reply = await fetch(
@@ -391,140 +370,53 @@ export default async function handler(req, res) {
     const page = Number(req.body?.page);
 
     if (!Number.isInteger(page) || page < 1 || page > 10000) {
-      return encodeResponse(res, 400, {
-        success: false,
-        error: 'Page must be an integer from 1 to 10000.'
-      });
+      return encodeResponse(res, 400, {success:false,error:'Page must be an integer from 1 to 10000.'});
     }
-
     const commit = req.body?.commit === true;
     const fetched = await sparkPage(page);
-
-    if (
-      !Number.isInteger(fetched.total) ||
-      !Number.isInteger(fetched.totalPages) ||
-      fetched.total < 0 ||
-      fetched.totalPages !== Math.ceil(fetched.total / 100) ||
-      (fetched.total > 0 && page > fetched.totalPages) ||
-      fetched.results.length !== Math.max(
-        0,
-        Math.min(100, fetched.total - (page - 1) * 100)
-      )
-    ) {
-      throw new Error(
-        'Unexpected Spark pagination; no records saved.'
-      );
+    if (!Number.isInteger(fetched.total) || !Number.isInteger(fetched.totalPages) ||
+        fetched.total < 0 || fetched.totalPages !== Math.ceil(fetched.total / 100) ||
+        (fetched.total > 0 && page > fetched.totalPages) ||
+        fetched.results.length !== Math.max(0, Math.min(100, fetched.total - (page - 1) * 100))) {
+      throw new Error('Unexpected Spark pagination; no records saved.');
     }
-
-    if (
-      commit &&
-      (
-        req.body?.expectedTotal !== fetched.total ||
-        req.body?.expectedTotalPages !== fetched.totalPages
-      )
-    ) {
-      throw new Error(
-        'Spark count changed or preview totals missing; no records saved.'
-      );
+    if (commit && (req.body?.expectedTotal !== fetched.total || req.body?.expectedTotalPages !== fetched.totalPages)) {
+      throw new Error('Spark count changed or preview totals missing; no records saved.');
     }
-
-    const matched = fetched.results.filter(
-      r => fountainHillsMatch(r) === 'match'
-    );
-
-    const review = fetched.results.filter(
-      r => fountainHillsMatch(r) === 'review'
-    ).length;
-
-    if (matched.length !== fetched.results.length) {
-      throw new Error(
-        'Unexpected city or property type; no records saved.'
-      );
-    }
-
+    const matched = fetched.results.filter(r => fountainHillsMatch(r) === 'match');
+    const review = fetched.results.filter(r => fountainHillsMatch(r) === 'review').length;
+    if (matched.length !== fetched.results.length) throw new Error('Unexpected city or property type; no records saved.');
     const mapped = matched.map(mapRecord);
-
-    if (mapped.some(x =>
-      !x ||
-      !/^\d{5,12}$/.test(x.mls_number) ||
-      !x.property_address ||
-      x.zip_code !== ZIP ||
-      String(x.listing_status || '').toLowerCase() !== 'closed' ||
-      !x.sold_date ||
-      x.sold_date < FROM ||
-      x.sold_date > TO
-    )) {
-      throw new Error(
-        'Incomplete or out-of-scope matched listing; no records saved.'
-      );
+    if (mapped.some(x => !x || !/^\d{5,12}$/.test(x.mls_number) || !x.property_address ||
+        x.zip_code !== ZIP || String(x.listing_status || '').toLowerCase() !== 'closed' ||
+        !x.sold_date || x.sold_date < FROM || x.sold_date > TO)) {
+      throw new Error('Incomplete or out-of-scope matched listing; no records saved.');
     }
-
     const keys = mapped.map(x => x.mls_number);
-
-    if (new Set(keys).size !== keys.length) {
-      throw new Error(
-        'Duplicate MLS numbers; no records saved.'
-      );
-    }
-
+    if (new Set(keys).size !== keys.length) throw new Error('Duplicate MLS numbers; no records saved.');
     const coverage = {
       livingSqft: mapped.filter(r => r.living_area_sqft != null).length,
       lotSqft: mapped.filter(r => r.lot_sqft != null).length,
       bedrooms: mapped.filter(r => r.bedrooms != null).length,
       bathrooms: mapped.filter(r => r.bathrooms_total != null).length
     };
-
-    if (!commit) {
-      return encodeResponse(res, 200, {
-        success: true,
-        mode: 'preview',
-        zip: ZIP,
-        from: FROM,
-        to: TO,
-        page,
-        total: fetched.total,
-        totalPages: fetched.totalPages,
-        scanned: fetched.results.length,
-        matched: mapped.length,
-        review,
-        dimensionCoverage: coverage,
-        mlsNumbers: keys
-      });
+    if (!commit) return encodeResponse(res,200,{success:true,mode:'preview',zip:ZIP,from:FROM,to:TO,page,total:fetched.total,totalPages:fetched.totalPages,scanned:fetched.results.length,matched:mapped.length,review,dimensionCoverage:coverage,mlsNumbers:keys});
+    if (!Array.isArray(req.body?.expectedMls) || JSON.stringify([...req.body.expectedMls].sort()) !== JSON.stringify([...keys].sort())) {
+      throw new Error('Preview MLS numbers do not match current page; no records saved.');
     }
-
-    if (
-      !Array.isArray(req.body?.expectedMls) ||
-      JSON.stringify([...req.body.expectedMls].sort()) !==
-      JSON.stringify([...keys].sort())
-    ) {
-      throw new Error(
-        'Preview MLS numbers do not match current page; no records saved.'
-      );
-    }
-
-    // Preserve previously populated data when Spark omits fields.
+    // Keep previously populated dimensions if Spark omits or masks them.
+    // Group by present keys so PostgREST never turns omitted dimensions into NULL.
     const groups = new Map();
-
     for (const row of mapped) {
       for (const key of Object.keys(row)) {
         if (row[key] === null) delete row[key];
       }
-
       const signature = Object.keys(row).sort().join(',');
-
-      if (!groups.has(signature)) {
-        groups.set(signature, []);
-      }
-
+      if (!groups.has(signature)) groups.set(signature, []);
       groups.get(signature).push(row);
     }
-
     const written = [];
-
-    for (const group of groups.values()) {
-      written.push(...await supabaseUpsert(group));
-    }
-
+    for (const group of groups.values()) written.push(...await supabaseUpsert(group));
     const verified = await countSaved(keys);
 
     if (verified !== keys.length) {
@@ -545,31 +437,25 @@ export default async function handler(req, res) {
       upserted: written.length,
       verified,
       sparkReportedTotal: fetched.total,
-
       dimensionCoverage: {
         livingSqft: mapped.filter(r => r.living_area_sqft != null).length,
         lotSqft: mapped.filter(r => r.lot_sqft != null).length,
         bedrooms: mapped.filter(r => r.bedrooms != null).length,
         bathrooms: mapped.filter(r => r.bathrooms_total != null).length
       },
-
       listingsWithImprovements:
         mapped.filter(row =>
           Object.keys(FIELDS).some(
             k => row[k] || row[`${k}_year`]
           )
         ).length,
-
       note:
         'Batch stored in Supabase; rerunning this page ' +
         'updates matching MLS numbers.'
     });
 
   } catch (err) {
-    console.error(
-      'ARMLS Fountain Hills sold import failed:',
-      err
-    );
+    console.error('ARMLS Fountain Hills sold import failed:', err);
 
     return encodeResponse(
       res,
