@@ -620,6 +620,63 @@ export default async function handler(req, res) {
   try {
     await authenticatedAdmin(req);
 
+    if (req.body?.zoningTest === true) {
+  const params = new URLSearchParams({
+    _filter: "ListingId Eq '7072379'",
+    _expand: "CustomFields",
+    _limit: "1"
+  });
+
+  const response = await fetch(
+    `https://replication.sparkapi.com/v1/listings?${params}`,
+    {
+      headers: {
+        Authorization: `Bearer ${SPARK}`,
+        Accept: "application/json"
+      }
+    }
+  );
+
+  const data = await response.json();
+  const listing = data?.D?.Results?.[0];
+
+  if (
+    !response.ok ||
+    String(listing?.StandardFields?.ListingId) !== "7072379"
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: "Expected MLS listing not returned."
+    });
+  }
+
+  const zoningFields = {};
+
+  function findZoning(obj, path = "") {
+    if (!obj || typeof obj !== "object") return;
+
+    for (const [key, value] of Object.entries(obj)) {
+      const field = path ? `${path}.${key}` : key;
+
+      if (/zoning|zone.?code|zone.?district/i.test(key)) {
+        zoningFields[field] = value;
+      } else if (value && typeof value === "object") {
+        findZoning(value, field);
+      }
+    }
+  }
+
+  findZoning(listing.StandardFields, "StandardFields");
+  findZoning(listing.CustomFields, "CustomFields");
+
+  return res.status(200).json({
+    success: true,
+    mlsNumber: "7072379",
+    zoningFields,
+    recordsSaved: 0
+  });
+}
+
     const page = Number(req.body?.page);
 
     if (
