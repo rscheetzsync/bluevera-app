@@ -1,8 +1,7 @@
-// Deploy as api/armls-sold-import-fountain-hills.js
-
 const SB = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
 const KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const SPARK = process.env.SPARK_ACCESS_TOKEN;
+
 const ZIP = '85268';
 const FROM = '2021-10-15';
 const TO = '2026-10-15';
@@ -36,6 +35,7 @@ const num = x =>
 
 const year = x => {
   const n = num(x);
+
   return Number.isInteger(n) && n >= 1800 && n <= 2027
     ? n
     : null;
@@ -50,6 +50,7 @@ function deepFind(obj, key) {
 
   for (const v of Object.values(obj)) {
     const x = deepFind(v, key);
+
     if (x != null) return x;
   }
 
@@ -161,7 +162,9 @@ function firstNumber(values, predicate) {
 
 function fountainHillsMatch(record) {
   const f = record.StandardFields || record;
+
   const city = String(f.City || '').trim().toLowerCase();
+
   const type = String(f.PropertyType || '').trim().toLowerCase();
 
   if (!city || !type) return 'review';
@@ -174,6 +177,7 @@ function fountainHillsMatch(record) {
 
 function mapRecord(record) {
   const f = record.StandardFields || record;
+
   const custom = record.CustomFields || f.CustomFields || {};
 
   const mls = textOrNull(f.ListingId || f.MlsId);
@@ -272,7 +276,197 @@ function mapRecord(record) {
   return row;
 }
 
-async function sparkPage(page) {
+// BLUEVERA SIX-SYSTEM COVERAGE TEST
+
+const SYSTEMS = {
+  hvac: {
+    label: 'HVAC',
+    details: [
+      'Heating',
+      'Cooling',
+      'HeatingFeatures',
+      'CoolingFeatures'
+    ]
+  },
+
+  roof: {
+    label: 'Roof',
+    details: [
+      'Roof',
+      'RoofFeatures',
+      'Roofing'
+    ]
+  },
+
+  water_heater: {
+    label: 'Water heater',
+    details: [
+      'WaterHeater',
+      'WaterHeaterFeatures',
+      'Water Heater',
+      'Water Heater Type',
+      'Water Htr'
+    ],
+    years: [
+      'Water Heater Yr Updated',
+      'Water Htr Yr Updated',
+      'WaterHeaterYearUpdated'
+    ]
+  },
+
+  electrical: {
+    label: 'Electrical panel / wiring',
+    details: [
+      'Electric',
+      'Electrical',
+      'ElectricalService',
+      'Electric Service',
+      'Electrical Panel'
+    ]
+  },
+
+  plumbing: {
+    label: 'Plumbing',
+    details: [
+      'Plumbing',
+      'PlumbingFeatures',
+      'Plumbing Type'
+    ]
+  },
+
+  sewer: {
+    label: 'Sewer',
+    details: [
+      'Sewer',
+      'SewerFeatures',
+      'Sewer Type',
+      'Septic',
+      'Sewer/Septic'
+    ],
+    years: [
+      'Sewer Yr Updated',
+      'Septic Yr Updated',
+      'SewerYearUpdated'
+    ]
+  }
+};
+
+function hasValue(value) {
+  if (value == null) return false;
+
+  if (Array.isArray(value)) {
+    return value.some(hasValue);
+  }
+
+  if (typeof value === 'object') {
+    return Object.values(value).some(hasValue);
+  }
+
+  return ![
+    '',
+    'none',
+    'unknown',
+    'not listed',
+    'n/a',
+    'na',
+    'null',
+    'undefined',
+    'false'
+  ].includes(
+    String(value).trim().toLowerCase()
+  );
+}
+
+function systemCoverage(records, mapped, savedRows = null) {
+  const savedById = new Map(
+    (savedRows || []).map(r => [
+      String(r.mls_number),
+      r
+    ])
+  );
+
+  return Object.fromEntries(
+    Object.entries(SYSTEMS).map(([key, spec]) => {
+      const persisted = Object.hasOwn(FIELDS, key);
+
+      let details = 0;
+      let updateYears = 0;
+      let storedYears = 0;
+
+      const labels = new Set();
+
+      records.forEach((record, i) => {
+        const f = record.StandardFields || record;
+
+        const custom =
+          record.CustomFields || f.CustomFields || {};
+
+        let foundDetail =
+          persisted && hasValue(mapped[i][key]);
+
+        let updateYear =
+          persisted ? mapped[i][key + '_year'] : null;
+
+        for (const label of spec.details) {
+          if (
+            hasValue(f[label]) ||
+            hasValue(deepFind(custom, label))
+          ) {
+            foundDetail = true;
+            labels.add(label);
+          }
+        }
+
+        for (const label of spec.years || []) {
+          const value = year(
+            f[label] ?? deepFind(custom, label)
+          );
+
+          if (value !== null) {
+            updateYear = value;
+            labels.add(label);
+          }
+        }
+
+        if (foundDetail) details++;
+
+        if (updateYear != null) {
+          updateYears++;
+
+          if (
+            persisted &&
+            savedRows &&
+            Number(
+              savedById.get(mapped[i].mls_number)?.[key + '_year']
+            ) === updateYear
+          ) {
+            storedYears++;
+          }
+        }
+      });
+
+      return [
+        key,
+        {
+          label: spec.label,
+          details,
+          updateYears,
+
+          storedYears:
+            persisted && savedRows
+              ? storedYears
+              : null,
+
+          writeMapped: persisted,
+
+          matchedLabels: [...labels]
+        }
+      ];
+    })
+  );
+}
+
+async function sparkPage(page, pageSize = 100) {
   if (!SPARK) {
     throw new Error('SPARK_ACCESS_TOKEN is missing.');
   }
@@ -287,7 +481,7 @@ async function sparkPage(page) {
 
   const params = new URLSearchParams({
     _filter: filter,
-    _limit: '100',
+    _limit: String(pageSize),
     _page: String(page),
     _expand: 'CustomFields',
     _pagination: '1',
@@ -320,10 +514,22 @@ async function sparkPage(page) {
 
   return {
     results: json.D.Results,
-    total: num(json.D.Pagination?.TotalRows),
-    totalPages: num(json.D.Pagination?.TotalPages),
-    pageSize: num(json.D.Pagination?.PageSize),
-    currentPage: num(json.D.Pagination?.CurrentPage)
+
+    total: num(
+      json.D.Pagination?.TotalRows
+    ),
+
+    totalPages: num(
+      json.D.Pagination?.TotalPages
+    ),
+
+    pageSize: num(
+      json.D.Pagination?.PageSize
+    ),
+
+    currentPage: num(
+      json.D.Pagination?.CurrentPage
+    )
   };
 }
 
@@ -332,13 +538,16 @@ async function supabaseUpsert(rows) {
     `${SB}/rest/v1/armls_sold_properties?on_conflict=mls_number`,
     {
       method: 'POST',
+
       headers: {
         apikey: KEY,
         Authorization: `Bearer ${KEY}`,
         'Content-Type': 'application/json',
         Prefer: 'resolution=merge-duplicates,return=representation'
       },
+
       body: JSON.stringify(rows),
+
       signal: AbortSignal.timeout(25000)
     }
   );
@@ -379,6 +588,7 @@ async function countSaved(numbers) {
           apikey: KEY,
           Authorization: `Bearer ${KEY}`
         },
+
         signal: AbortSignal.timeout(12000)
       }
     );
@@ -425,13 +635,24 @@ export default async function handler(req, res) {
 
     const commit = req.body?.commit === true;
 
-    const fetched = await sparkPage(page);
+    const pilot = req.body?.test25 === true;
+
+    const pageSize = pilot ? 25 : 100;
+
+    if (pilot && page !== 1) {
+      return encodeResponse(res, 400, {
+        success: false,
+        error: 'The 25-listing test only supports page 1.'
+      });
+    }
+
+    const fetched = await sparkPage(page, pageSize);
 
     const total = fetched.total;
 
     const pages =
       Number.isInteger(total) && total >= 0
-        ? Math.ceil(total / 100)
+        ? Math.ceil(total / pageSize)
         : null;
 
     const expectedRows =
@@ -439,7 +660,10 @@ export default async function handler(req, res) {
         ? null
         : Math.max(
             0,
-            Math.min(100, total - (page - 1) * 100)
+            Math.min(
+              pageSize,
+              total - (page - 1) * pageSize
+            )
           );
 
     if (total === 0 && fetched.results.length === 0) {
@@ -454,7 +678,7 @@ export default async function handler(req, res) {
       page > pages ||
       (
         fetched.pageSize !== null &&
-        fetched.pageSize !== 100
+        fetched.pageSize !== pageSize
       ) ||
       (
         fetched.currentPage !== null &&
@@ -525,7 +749,9 @@ export default async function handler(req, res) {
       );
     }
 
-    const keys = mapped.map(x => x.mls_number);
+    const keys = mapped.map(
+      x => x.mls_number
+    );
 
     if (new Set(keys).size !== keys.length) {
       throw new Error(
@@ -551,23 +777,47 @@ export default async function handler(req, res) {
       ).length
     };
 
+    // PREVIEW MODE: NO DATABASE WRITES
+
     if (!commit) {
       return encodeResponse(res, 200, {
         success: true,
+
         mode: 'preview',
+
         zip: ZIP,
+
         from: FROM,
+
         to: TO,
+
         page,
+
+        test25: pilot,
+
+        pageSize,
+
         total: fetched.total,
+
         totalPages: fetched.totalPages,
+
         scanned: fetched.results.length,
+
         matched: mapped.length,
+
         review,
+
         dimensionCoverage: coverage,
+
+        systems: pilot
+          ? systemCoverage(matched, mapped)
+          : undefined,
+
         mlsNumbers: keys
       });
     }
+
+    // VERIFY PREVIEW MLS NUMBERS BEFORE SAVING
 
     if (
       !Array.isArray(req.body?.expectedMls) ||
@@ -579,7 +829,7 @@ export default async function handler(req, res) {
       );
     }
 
-    // Preserve existing populated information when Spark omits fields.
+    // PRESERVE EXISTING INFORMATION WHEN SPARK RETURNS NULL
 
     const groups = new Map();
 
@@ -590,7 +840,8 @@ export default async function handler(req, res) {
         }
       }
 
-      const signature = Object.keys(row).sort().join(',');
+      const signature =
+        Object.keys(row).sort().join(',');
 
       if (!groups.has(signature)) {
         groups.set(signature, []);
@@ -602,10 +853,30 @@ export default async function handler(req, res) {
     const written = [];
 
     for (const group of groups.values()) {
-      written.push(...await supabaseUpsert(group));
+      written.push(
+        ...await supabaseUpsert(group)
+      );
     }
 
     const verified = await countSaved(keys);
+
+    const systems = pilot
+      ? systemCoverage(matched, mapped, written)
+      : undefined;
+
+    if (
+      pilot &&
+      Object.values(systems).some(
+        r =>
+          r.writeMapped &&
+          r.storedYears !== r.updateYears
+      )
+    ) {
+      throw new Error(
+        'Test listings were upserted, but an imported system update year ' +
+        'did not match the returned database value. Review before bulk import.'
+      );
+    }
 
     if (verified !== keys.length) {
       throw new Error(
@@ -613,6 +884,8 @@ export default async function handler(req, res) {
         `MLS numbers. Review before retrying.`
       );
     }
+
+    // RETURN VERIFIED IMPORT RESULTS
 
     return encodeResponse(res, 200, {
       success: true,
@@ -622,6 +895,12 @@ export default async function handler(req, res) {
       page,
 
       mode: 'committed',
+
+      test25: pilot,
+
+      pageSize,
+
+      systems,
 
       matched: keys.length,
 
