@@ -637,7 +637,7 @@ export default async function handler(req, res) {
 
     const pilot = req.body?.test25 === true;
 
-    const pageSize = pilot ? 25 : 100;
+    const pageSize = pilot ? 25 : (req.body?.batchSize === 50 ? 50 : 100);
 
     if (pilot && page !== 1) {
       return encodeResponse(res, 400, {
